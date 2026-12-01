@@ -1,0 +1,19 @@
+# ESP-IDF build output and logs
+build/
+*.log
+
+# Downloaded / managed dependencies
+managed_components/
+
+# Local scratchpad / temporary notes
+scratchpad/
+
+# Generated SDK config (keep sdkconfig.defaults tracked)
+sdkconfig
+sdkconfig.old
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,4 @@
+dependencies:
+  # ConfigManager / MessageStore JSON (vendored code uses the ArduinoJson v7 API)
+  idf: ">=5.3"
+  bblanchon/ArduinoJson: "^7.4"

@@ -1,0 +1,9 @@
+# Name,   Type, SubType, Offset,   Size,   Flags
+# Custom table for the 16 MB flash of the T-Watch Ultra.
+# The default 1 MB factory partition cannot hold the app once the
+# BLE (NimBLE) stack is linked in (~1.6 MB), and only ~1 MB of the
+# 16 MB flash was in use.
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x300000,
+locked,   data, nvs,     0x310000, 0x100000,

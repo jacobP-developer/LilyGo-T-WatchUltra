@@ -1,0 +1,710 @@
+#include "network_ctl.h"
+#include "ble_spam.h"
+#include "opsec.h"
+#include "ui_unlocked.h"
+
+#include "esp_check.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_wifi.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include <stdlib.h>
+#include <string.h>
+
+#if CONFIG_BT_ENABLED && CONFIG_BT_NIMBLE_ENABLED
+#include "host/ble_hs.h"
+#include "host/util/util.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "services/gap/ble_svc_gap.h"
+#define BLE_SUPPORT 1
+#endif
+
+static const char *TAG = "NET";
+
+static net_state_t s_state;
+static net_state_cb_t s_cb;
+static void *s_cb_ctx;
+
+static bool s_wifi_inited;
+static bool s_wifi_busy;   // guard against re-entrancy from the LVGL task
+static bool s_ble_busy;
+static bool s_connect_pending;  // STA_START should connect, not scan
+static char s_pending_ssid[33];
+static char s_pending_pass[65];
+static wifi_ap_record_t s_ap_records[NETWORK_MAX_APS];
+static int s_ap_count;
+static esp_netif_t *s_sta_netif;
+#ifdef BLE_SUPPORT
+static volatile bool s_ble_stopping;
+#endif
+
+static void notify(void)
+{
+    if (s_cb) {
+        s_cb(&s_state, s_cb_ctx);
+    }
+}
+
+// ------------------------------------------------------------
+// Wi-Fi (station: active scan + WPA2-PSK connect, creds in NVS)
+// ------------------------------------------------------------
+#define WIFI_NVS_NAMESPACE "wifi"
+
+static void wifi_save_credentials(const char *ssid, const char *pass)
+{
+    nvs_handle_t h;
+    if (nvs_open(WIFI_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    nvs_set_str(h, "ssid", ssid);
+    nvs_set_str(h, "pass", pass);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static bool wifi_load_credentials(char *ssid, size_t ssid_len, char *pass, size_t pass_len)
+{
+    nvs_handle_t h;
+    if (nvs_open(WIFI_NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    size_t s_len = ssid_len, p_len = pass_len;
+    esp_err_t err = nvs_get_str(h, "ssid", ssid, &s_len) || nvs_get_str(h, "pass", pass, &p_len)
+                        ? ESP_FAIL : ESP_OK;
+    nvs_close(h);
+    return err == ESP_OK && ssid[0] != '\0';
+}
+
+// ------------------------------------------------------------
+// Event-task offload.
+//
+// The default system event task ("sys_evt") has only a ~2.3 KB stack.
+// The handlers below do real work (scan record copy, Logs console
+// writes, LVGL list rebuilds through notify()); doing that directly on
+// sys_evt overflowed it and rebooted the watch ("A stack overflow in
+// task sys_evt"). The handler now only posts the event id to a queue,
+// and a dedicated worker task with a 6 KB stack runs the actual logic.
+// ------------------------------------------------------------
+typedef enum {
+    NET_EVT_STA_START,
+    NET_EVT_SCAN_DONE,
+    NET_EVT_DISCONNECTED,
+    NET_EVT_GOT_IP,
+} net_evt_t;
+
+static QueueHandle_t s_evt_queue;
+
+static void post_net_evt(net_evt_t evt)
+{
+    if (s_evt_queue) {
+        xQueueSend(s_evt_queue, &evt, 0);
+    }
+}
+
+static void wifi_process_evt(net_evt_t evt)
+{
+    switch (evt) {
+    case NET_EVT_STA_START:
+        s_state.wifi_active = true;
+        if (s_connect_pending) {
+            // Connect request arrived while Wi-Fi was off: apply the
+            // config and associate instead of scanning.
+            s_connect_pending = false;
+            wifi_config_t cfg = { 0 };
+            strlcpy((char *)cfg.sta.ssid, s_pending_ssid, sizeof(cfg.sta.ssid));
+            strlcpy((char *)cfg.sta.password, s_pending_pass, sizeof(cfg.sta.password));
+            cfg.sta.threshold.authmode = s_pending_pass[0] ? WIFI_AUTH_WPA2_PSK
+                                                           : WIFI_AUTH_OPEN;
+            s_state.wifi_connecting = true;
+            s_state.wifi_connect_failed = false;
+            notify();
+            ui_log_append("Wi-Fi: connecting to %s", s_pending_ssid);
+            esp_wifi_set_config(WIFI_IF_STA, &cfg);
+            esp_wifi_connect();
+        } else {
+            s_state.wifi_scanning = true;
+            notify();
+            ui_log_append("Wi-Fi: scan started");
+            // Async: results arrive via SCAN_DONE. A blocking scan here
+            // would stall the worker (and previously the event task) for
+            // the whole scan duration.
+            esp_wifi_scan_start(NULL, false);
+        }
+        break;
+
+    case NET_EVT_SCAN_DONE: {
+        s_state.wifi_scanning = false;
+        uint16_t ap_count = 0;
+        esp_wifi_scan_get_ap_num(&ap_count);
+        s_state.wifi_ap_count = ap_count;
+
+        // Keep the records for the Wi-Fi Setup page; log them to the
+        // on-device Logs console (SSID / channel / RSSI).
+        s_ap_count = 0;
+        if (ap_count > 0) {
+            uint16_t n = ap_count > NETWORK_MAX_APS ? NETWORK_MAX_APS : ap_count;
+            if (esp_wifi_scan_get_ap_records(&n, s_ap_records) == ESP_OK) {
+                s_ap_count = n;
+                for (int i = 0; i < n; i++) {
+                    char ssid[33];
+                    memcpy(ssid, s_ap_records[i].ssid, 32);
+                    ssid[32] = '\0';
+                    // Cap the SSID at 20 chars so a line always fits the
+                    // Logs console without wrapping off screen.
+                    ui_log_append("%-20.20s ch%-2d %4d dBm",
+                                  ssid[0] ? ssid : "(hidden)",
+                                  s_ap_records[i].primary, s_ap_records[i].rssi);
+                }
+            }
+            // Drop any records beyond what we kept.
+            esp_wifi_clear_ap_list();
+        }
+        ui_log_append("Wi-Fi: %d APs visible", ap_count);
+        notify();
+        break;
+    }
+
+    case NET_EVT_DISCONNECTED:
+        if (s_state.wifi_connecting) {
+            s_state.wifi_connecting = false;
+            s_state.wifi_connected = false;
+            s_state.wifi_connect_failed = true;
+            ui_log_append("Wi-Fi: connect FAILED");
+        } else if (s_state.wifi_connected) {
+            s_state.wifi_connected = false;
+            s_state.wifi_ip[0] = '\0';
+            ui_log_append("Wi-Fi: disconnected");
+        }
+        notify();
+        break;
+
+    case NET_EVT_GOT_IP:
+        // s_state.wifi_ip was filled in by wifi_event_handler while the
+        // event payload was still valid.
+        s_state.wifi_connecting = false;
+        s_state.wifi_connected = true;
+        s_state.wifi_connect_failed = false;
+        ui_log_append("Wi-Fi: connected %s", s_state.wifi_ip);
+        // Persist the working credentials (only the pair the UI used).
+        if (s_pending_ssid[0]) {
+            wifi_save_credentials(s_pending_ssid, s_pending_pass);
+        }
+        notify();
+        break;
+    }
+}
+
+static void net_worker_task(void *arg)
+{
+    (void)arg;
+    net_evt_t evt;
+    for (;;) {
+        if (xQueueReceive(s_evt_queue, &evt, portMAX_DELAY) == pdTRUE) {
+            wifi_process_evt(evt);
+        }
+    }
+}
+
+static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    // Minimal work only: copy tiny payloads, post to the worker queue.
+    if (base == WIFI_EVENT) {
+        if (id == WIFI_EVENT_STA_START) {
+            post_net_evt(NET_EVT_STA_START);
+        } else if (id == WIFI_EVENT_SCAN_DONE) {
+            post_net_evt(NET_EVT_SCAN_DONE);
+        } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
+            post_net_evt(NET_EVT_DISCONNECTED);
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *evt = (ip_event_got_ip_t *)data;
+        snprintf(s_state.wifi_ip, sizeof(s_state.wifi_ip), IPSTR, IP2STR(&evt->ip_info.ip));
+        post_net_evt(NET_EVT_GOT_IP);
+    }
+}
+
+static esp_err_t wifi_ensure_inited(void)
+{
+    if (s_wifi_inited) {
+        return ESP_OK;
+    }
+
+    // NVS is required by the Wi-Fi driver (calibration data)
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_RETURN_ON_ERROR(err, TAG, "nvs_flash_init failed");
+
+    // esp_netif_init / event loop may already be up from a previous
+    // suspend/resume cycle - tolerate ESP_ERR_INVALID_STATE there.
+    err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_RETURN_ON_ERROR(err, TAG, "esp_netif_init failed");
+    }
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_RETURN_ON_ERROR(err, TAG, "event loop create failed");
+    }
+
+    if (s_sta_netif == NULL) {
+        esp_netif_create_default_wifi_sta();
+        s_sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    }
+
+    // Privacy: random per-boot hostname (DHCP/mDNS do not leak the board).
+    opsec_apply_hostname(s_sta_netif);
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "esp_wifi_init failed");
+
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                   wifi_event_handler, NULL), TAG, "register handler failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "set mode failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "set storage failed");
+
+    s_wifi_inited = true;
+    return ESP_OK;
+}
+
+esp_err_t network_wifi_stop(void)
+{
+    if (!s_state.wifi_active) {
+        return ESP_OK;
+    }
+    if (s_wifi_busy) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_wifi_busy = true;
+
+    ESP_LOGI(TAG, "Wi-Fi stopping");
+    esp_err_t err = esp_wifi_stop();
+    if (err == ESP_OK) {
+        s_state.wifi_active = false;
+        s_state.wifi_scanning = false;
+        s_state.wifi_ap_count = 0;
+        s_state.wifi_connecting = false;
+        s_state.wifi_connected = false;
+        s_state.wifi_connect_failed = false;
+        s_state.wifi_ip[0] = '\0';
+        ui_log_append("Wi-Fi: off");
+        notify();
+    }
+
+    s_wifi_busy = false;
+    return err;
+}
+
+// Full suspend: stop the radio AND de-init the driver so its internal
+// buffers (~100 KB) are actually returned to the heap. esp_wifi_stop()
+// alone keeps them allocated (observed: only ~36 KB internal free right
+// after a "Wi-Fi stopping" log - not enough for the BT controller plus
+// the display DMA bounce buffer).
+esp_err_t network_wifi_suspend(void)
+{
+    if (!s_wifi_inited) {
+        return ESP_OK;
+    }
+    if (s_wifi_busy) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = network_wifi_stop();
+    if (err != ESP_OK) {
+        return err;
+    }
+    esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                 wifi_event_handler);
+    err = esp_wifi_deinit();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_deinit failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    s_wifi_inited = false;
+    if (s_sta_netif != NULL) {
+        esp_netif_destroy(s_sta_netif);
+        s_sta_netif = NULL;
+    }
+    ESP_LOGI(TAG, "Wi-Fi suspended (driver de-initialised)");
+    return ESP_OK;
+}
+
+esp_err_t network_wifi_toggle(void)
+{
+    if (s_state.wifi_active) {
+        return network_wifi_stop();
+    }
+    if (s_wifi_busy) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_wifi_busy = true;
+
+    esp_err_t err = ESP_OK;
+    {
+        // The BT controller + Wi-Fi driver together exceed the internal RAM
+        // this build can spare - enabling both at once exhausted internal
+        // memory (LVGL flush buffers failed to allocate). Enforce
+        // one-radio-at-a-time.
+        if (s_state.ble_active) {
+            ui_log_append("Wi-Fi: stopping BLE (one radio at a time)");
+            network_ble_stop();
+        }
+        // BLE spam keeps NimBLE resident; give the controller back first.
+        if (ble_spam_is_resident()) {
+            ui_log_append("Wi-Fi: releasing BLE spam stack");
+            ble_spam_release_radio();
+        }
+        err = wifi_ensure_inited();
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Wi-Fi initialising (network stack init called)");
+            ui_log_append("Wi-Fi: initialising");
+            err = esp_wifi_start();
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Wi-Fi start failed: %s", esp_err_to_name(err));
+            ui_log_append("Wi-Fi: start FAILED (%s)", esp_err_to_name(err));
+        }
+    }
+
+    s_wifi_busy = false;
+    return err;
+}
+
+// ------------------------------------------------------------
+// WPA2 connection flow
+// ------------------------------------------------------------
+int network_wifi_get_aps(wifi_ap_record_t *out, int max)
+{
+    if (out == NULL || max <= 0) {
+        return 0;
+    }
+    int n = s_ap_count < max ? s_ap_count : max;
+    memcpy(out, s_ap_records, n * sizeof(wifi_ap_record_t));
+    return n;
+}
+
+static esp_err_t wifi_connect_common(const char *ssid, const char *pass)
+{
+    if (ssid == NULL || ssid[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    strlcpy(s_pending_ssid, ssid, sizeof(s_pending_ssid));
+    strlcpy(s_pending_pass, pass ? pass : "", sizeof(s_pending_pass));
+
+    if (!s_state.wifi_active) {
+        // Let the STA_START event apply the config and connect.
+        s_connect_pending = true;
+        esp_err_t err = wifi_ensure_inited();
+        if (err == ESP_OK) {
+            ui_log_append("Wi-Fi: initialising");
+            err = esp_wifi_start();
+        }
+        if (err != ESP_OK) {
+            s_connect_pending = false;
+        }
+        return err;
+    }
+
+    // Wi-Fi already running: associate directly.
+    wifi_config_t cfg = { 0 };
+    strlcpy((char *)cfg.sta.ssid, s_pending_ssid, sizeof(cfg.sta.ssid));
+    strlcpy((char *)cfg.sta.password, s_pending_pass, sizeof(cfg.sta.password));
+    cfg.sta.threshold.authmode = s_pending_pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    s_state.wifi_connecting = true;
+    s_state.wifi_connect_failed = false;
+    s_state.wifi_connected = false;
+    notify();
+    ui_log_append("Wi-Fi: connecting to %s", s_pending_ssid);
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    if (err == ESP_OK) {
+        err = esp_wifi_connect();
+    }
+    if (err != ESP_OK) {
+        s_state.wifi_connecting = false;
+        s_state.wifi_connect_failed = true;
+        ui_log_append("Wi-Fi: connect FAILED (%s)", esp_err_to_name(err));
+        notify();
+    }
+    return err;
+}
+
+esp_err_t network_wifi_connect(const char *ssid, const char *password)
+{
+    if (s_wifi_busy) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_wifi_busy = true;
+    esp_err_t err = wifi_connect_common(ssid, password);
+    s_wifi_busy = false;
+    return err;
+}
+
+esp_err_t network_wifi_connect_saved(void)
+{
+    char ssid[33] = { 0 }, pass[65] = { 0 };
+    if (!wifi_load_credentials(ssid, sizeof(ssid), pass, sizeof(pass))) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    return network_wifi_connect(ssid, pass);
+}
+
+bool network_wifi_is_connected(void)
+{
+    return s_state.wifi_connected;
+}
+
+// True once esp_wifi is started (tools like deauth/beacon need it up).
+bool network_wifi_is_active(void)
+{
+    return s_state.wifi_active;
+}
+
+// Re-scan without dropping an existing connection (starts Wi-Fi if off).
+esp_err_t network_wifi_scan_request(void)
+{
+    if (s_wifi_busy) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_state.wifi_active) {
+        return network_wifi_toggle(); // start + auto-scan
+    }
+    s_wifi_busy = true;
+    esp_err_t err = esp_wifi_scan_start(NULL, false);
+    if (err == ESP_OK) {
+        s_state.wifi_scanning = true;
+        notify();
+        ui_log_append("Wi-Fi: scan started");
+    } else {
+        ui_log_append("Wi-Fi: scan FAILED (%s)", esp_err_to_name(err));
+    }
+    s_wifi_busy = false;
+    return err;
+}
+
+esp_err_t network_wifi_forget(void)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(WIFI_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    nvs_erase_key(h, "ssid");
+    nvs_erase_key(h, "pass");
+    nvs_commit(h);
+    nvs_close(h);
+    ui_log_append("Wi-Fi: credentials forgotten");
+    return ESP_OK;
+}
+
+// ------------------------------------------------------------
+// BLE (NimBLE peripheral, advertising)
+// ------------------------------------------------------------
+#ifdef BLE_SUPPORT
+
+#define BLE_DEVICE_NAME_FALLBACK "Watch-Ultra"
+// Privacy: random per-boot BLE name (WU-XXXXXX) from the OpSec layer.
+#define BLE_DEVICE_NAME opsec_ble_name()
+
+static void ble_start_advertising(void);
+
+static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
+{
+    switch (event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        if (event->connect.status == 0) {
+            ui_log_append("BLE: connected");
+        } else {
+            ui_log_append("BLE: connect failed");
+            if (!s_ble_stopping) ble_start_advertising();
+        }
+        break;
+    case BLE_GAP_EVENT_DISCONNECT:
+        ui_log_append("BLE: disconnected");
+        if (!s_ble_stopping) ble_start_advertising();
+        break;
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        // Also fires when the host stops advertising during nimble_port_stop().
+        // Restarting then races the shutdown and fails with BLE_HS_EDISABLED.
+        if (!s_ble_stopping) ble_start_advertising();
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static void ble_start_advertising(void)
+{
+    if (s_ble_stopping) {
+        return;
+    }
+    struct ble_gap_adv_params adv_params = { 0 };
+    struct ble_hs_adv_fields fields = { 0 };
+
+    // Connectable, general-discoverable, BR/EDR not supported.
+    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.name = (uint8_t *)BLE_DEVICE_NAME;
+    fields.name_len = strlen(BLE_DEVICE_NAME);
+    fields.name_is_complete = 1;
+
+    int rc = ble_gap_adv_set_fields(&fields);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_gap_adv_set_fields rc=%d", rc);
+        ui_log_append("BLE: adv fields rc=%d", rc);
+        return;
+    }
+    adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
+    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    // Explicit 20-50 ms fast-advertising interval (units of 0.625 ms) so
+    // scanners find the device quickly instead of relying on defaults.
+    adv_params.itvl_min = 0x20;  // 32 * 0.625 ms = 20 ms
+    adv_params.itvl_max = 0x50;  // 80 * 0.625 ms = 50 ms
+    rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER, &adv_params,
+                           ble_gap_event_cb, NULL);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_gap_adv_start rc=%d", rc);
+        ui_log_append("BLE: adv start rc=%d", rc);
+        return;
+    }
+    ESP_LOGI(TAG, "BLE advertising as \"%s\"", BLE_DEVICE_NAME);
+    ui_log_append("BLE: advertising \"%s\"", BLE_DEVICE_NAME);
+}
+
+static void ble_on_sync(void)
+{
+    int rc = ble_hs_util_ensure_addr(0);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_hs_util_ensure_addr rc=%d", rc);
+        ui_log_append("BLE: addr sync rc=%d", rc);
+        return;
+    }
+    s_ble_stopping = false;
+    ble_start_advertising();
+    s_state.ble_active = true;
+    notify();
+}
+
+static void ble_host_task(void *param)
+{
+    nimble_port_run(); // returns on nimble_port_stop()
+    nimble_port_freertos_deinit();
+}
+
+#endif // BLE_SUPPORT
+
+esp_err_t network_ble_stop(void)
+{
+#ifndef BLE_SUPPORT
+    return ESP_OK;
+#else
+    if (!s_state.ble_active) {
+        return ESP_OK;
+    }
+    if (s_ble_busy) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_ble_busy = true;
+
+    esp_err_t err = ESP_OK;
+    ESP_LOGI(TAG, "BLE stopping");
+    ui_log_append("BLE: off");
+    // Stop advertising first and suppress the restart callbacks that the
+    // stop procedure itself triggers (they race the shutdown and log
+    // BLE_HS_EDISABLED / rc=30).
+    s_ble_stopping = true;
+    int rc = ble_gap_adv_stop();
+    if (rc != 0 && rc != BLE_HS_EALREADY && rc != BLE_HS_EDISABLED) {
+        ESP_LOGW(TAG, "ble_gap_adv_stop rc=%d", rc);
+    }
+    err = nimble_port_stop();
+    if (err == ESP_OK) {
+        nimble_port_deinit();
+        s_state.ble_active = false;
+        s_ble_stopping = false;
+        notify();
+    } else {
+        s_ble_stopping = false;
+    }
+
+    s_ble_busy = false;
+    return err;
+#endif
+}
+
+esp_err_t network_ble_toggle(void)
+{
+#ifndef BLE_SUPPORT
+    ESP_LOGW(TAG, "BLE requested but BT/NimBLE is not enabled in sdkconfig");
+    ui_log_append("BLE: not built into this firmware");
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    if (s_state.ble_active) {
+        return network_ble_stop();
+    }
+    // The BLE spam module owns NimBLE while it runs - the network stack
+    // must not double-init the host.
+    if (ble_spam_is_running() || ble_spam_is_resident()) {
+        ui_log_append("BLE: busy with BLE Spam - stop it first");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_ble_busy) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_ble_busy = true;
+
+    esp_err_t err = ESP_OK;
+    {
+        // One radio at a time (see network_wifi_toggle)
+        if (s_state.wifi_active) {
+            ui_log_append("BLE: stopping Wi-Fi (one radio at a time)");
+            network_wifi_stop();
+        }
+        ESP_LOGI(TAG, "BLE initialising (NimBLE stack init called)");
+        ui_log_append("BLE: initialising");
+        s_ble_stopping = false;
+        err = nimble_port_init();
+        if (err == ESP_OK) {
+            ble_hs_cfg.sync_cb = ble_on_sync;
+            ble_svc_gap_init();
+            // Set the GAP name once at init (not per sync): it is used both
+            // by the advertisement and by GATT queries after connection.
+            ble_svc_gap_device_name_set(BLE_DEVICE_NAME);
+            nimble_port_freertos_init(ble_host_task);
+            // ble_active flips in ble_on_sync when the host is up
+        } else {
+            ESP_LOGE(TAG, "nimble_port_init failed: %s", esp_err_to_name(err));
+            ui_log_append("BLE: init FAILED (%s)", esp_err_to_name(err));
+        }
+    }
+
+    s_ble_busy = false;
+    return err;
+#endif
+}
+
+// ------------------------------------------------------------
+esp_err_t network_init(net_state_cb_t cb, void *user_ctx)
+{
+    s_cb = cb;
+    s_cb_ctx = user_ctx;
+    memset(&s_state, 0, sizeof(s_state));
+
+    // Event worker: 6 KB stack so scan-record copies, Logs writes and
+    // LVGL rebuilds never run on the ~2.3 KB sys_evt task.
+    s_evt_queue = xQueueCreate(8, sizeof(net_evt_t));
+    if (s_evt_queue == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreate(net_worker_task, "net_work", 6144, NULL, 5, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
