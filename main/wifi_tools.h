@@ -44,6 +44,11 @@ esp_err_t wifi_tools_beacon_start_generic(uint8_t copies);
 
 void wifi_tools_beacon_stop(void);
 
+// Stop every raw-transmission tool (deauth + beacons) and wait (bounded)
+// until the worker has left the TX loop and disabled promiscuous mode.
+// Must be called before Wi-Fi teardown (esp_wifi_stop / esp_wifi_deinit).
+void wifi_tools_stop_all(void);
+
 #ifdef __cplusplus
 }
 #endif

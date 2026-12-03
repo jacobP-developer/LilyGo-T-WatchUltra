@@ -1,5 +1,6 @@
 #include "gps_ctl.h"
 #include "board_config.h"
+#include "board_init.h"
 #include "time_ctl.h"
 
 #include "driver/uart.h"
@@ -152,6 +153,11 @@ esp_err_t gps_ctl_init(void)
     if (s_task != NULL) {
         return ESP_OK;
     }
+
+    // Power the receiver first: BLDO1 is off at boot, and without it the
+    // MIA-M10Q emits nothing (the page used to show only "--").
+    board_gnss_rail(true);
+    vTaskDelay(pdMS_TO_TICKS(10)); // let the rail and receiver settle
 
     uart_config_t cfg = {
         .baud_rate = GPS_UART_BAUD,

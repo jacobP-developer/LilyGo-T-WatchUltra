@@ -138,6 +138,74 @@ void board_sensor_rail(bool on)
     }
 }
 
+// GNSS rail (BLDO1, 3.3 V). The MIA-M10Q is dark until this is on - the
+// firmware never enabled it, which is why the GPS page showed only "--".
+void board_gnss_rail(bool on)
+{
+    uint8_t reg = 0;
+    if (on) {
+        i2c_write_reg(s_axp_dev, AXP2101_BLDO1_VOLTAGE, 0x1C);  // 3.3 V
+        i2c_read_reg(s_axp_dev, AXP2101_LDO_ONOFF_CTRL0, &reg);
+        reg |= (1 << AXP2101_BLDO1_BIT);
+        i2c_write_reg(s_axp_dev, AXP2101_LDO_ONOFF_CTRL0, reg);
+        ESP_LOGI(TAG, "AXP2101 BLDO1 enabled (3.3 V, GNSS)");
+    } else {
+        i2c_read_reg(s_axp_dev, AXP2101_LDO_ONOFF_CTRL0, &reg);
+        reg &= ~(1 << AXP2101_BLDO1_BIT);
+        i2c_write_reg(s_axp_dev, AXP2101_LDO_ONOFF_CTRL0, reg);
+    }
+}
+
+// NFC rail (DLDO1, 3.3 V). Per armSeb's power notes the rail is "off until
+// used"; most units boot with it on by PMU default, but never rely on that.
+// IMPORTANT: keep it on whenever the shared SPI bus is active - an
+// unpowered NFC chip pulls the bus down and the SX1262 stops answering.
+void board_nfc_rail(bool on)
+{
+    uint8_t reg = 0;
+    if (on) {
+        i2c_write_reg(s_axp_dev, AXP2101_DLDO1_VOLTAGE, 0x1C);  // 3.3 V
+        i2c_read_reg(s_axp_dev, AXP2101_LDO_ONOFF_CTRL0, &reg);
+        reg |= (1 << AXP2101_DLDO1_BIT);
+        i2c_write_reg(s_axp_dev, AXP2101_LDO_ONOFF_CTRL0, reg);
+        ESP_LOGI(TAG, "AXP2101 DLDO1 enabled (3.3 V, NFC)");
+    } else {
+        i2c_read_reg(s_axp_dev, AXP2101_LDO_ONOFF_CTRL0, &reg);
+        reg &= ~(1 << AXP2101_DLDO1_BIT);
+        i2c_write_reg(s_axp_dev, AXP2101_LDO_ONOFF_CTRL0, reg);
+    }
+}
+
+// SD card rail (ALDO1, 3.3 V). Only power a card that is actually inserted:
+// an unpowered inserted card pulls the shared SPI bus down (see NFC rail
+// note). An empty socket is harmless, so the rail goes off when no card is
+// detected.
+void board_sd_rail(bool on)
+{
+    uint8_t reg = 0;
+    if (on) {
+        i2c_write_reg(s_axp_dev, AXP2101_ALDO1_VOLTAGE, 0x1C);  // 3.3 V
+        i2c_read_reg(s_axp_dev, AXP2101_LDO_ONOFF_CTRL0, &reg);
+        reg |= (1 << 0); // ALDO1 enable bit
+        i2c_write_reg(s_axp_dev, AXP2101_LDO_ONOFF_CTRL0, reg);
+        ESP_LOGI(TAG, "AXP2101 ALDO1 enabled (3.3 V, SD card)");
+    } else {
+        i2c_read_reg(s_axp_dev, AXP2101_LDO_ONOFF_CTRL0, &reg);
+        reg &= ~(1 << 0);
+        i2c_write_reg(s_axp_dev, AXP2101_LDO_ONOFF_CTRL0, reg);
+    }
+}
+
+// SD card insert detect: XL9555 input port `port` (0 or 1), active low.
+esp_err_t board_xl9555_read_input(int port, uint8_t *val)
+{
+    if (s_xl9555_dev == NULL || val == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint8_t reg = port == 0 ? 0x00 : 0x01; // INPUT_PORT0/1
+    return i2c_read_reg(s_xl9555_dev, reg, val);
+}
+
 // Add a device on the shared system I2C bus (used by step_ctl for the
 // BHI260AP; 400 kHz like every other device on this bus).
 esp_err_t board_i2c_add_device(uint8_t addr, i2c_master_dev_handle_t *out)
@@ -217,21 +285,23 @@ esp_err_t board_display_init(esp_lcd_panel_handle_t *panel_handle, esp_lcd_panel
 {
     ESP_LOGI(TAG, "Initialise QSPI bus for display");
 
-    // max_transfer_sz must cover the largest SPI transaction. The SPI
-    // master hardware caps a DMA transaction at 32 KB regardless
-    // (SPI_LL_DMA_MAX_BIT_LEN), so esp_lcd splits bigger flushes into
-    // chunks automatically. We deliberately cap chunks BELOW the 32 KB
-    // hardware limit: esp_lcd bounces every chunk through an internal
-    // DMA-capable buffer, and with Wi-Fi/BLE loaded only ~40-60 KB of
-    // internal RAM stays free - a 32 KB bounce buffer then fails to
-    // allocate ("Failed to allocate priv TX buffer"), the flush errors,
-    // LVGL re-invalidates in a tight loop and IDLE0 starves (task_wdt).
-    // 12 rows x 410 px x 2 B = 9.8 KB: small enough to survive with the
-    // BT controller resident (~30 KB of internal RAM), large enough to
-    // keep the 80 MHz QSPI bus fed.
+    // max_transfer_sz sets the flush chunk size: esp_lcd splits bigger
+    // flushes into chunks of exactly this size, and (because the LVGL draw
+    // buffers live in PSRAM, see below) bounces EVERY chunk through a
+    // transient internal DMA buffer that is allocated and freed per chunk.
+    // When internal RAM is fragmented (Wi-Fi init/stop cycles + MeshCore),
+    // that allocation is the one that fails ("Failed to allocate priv TX
+    // buffer"), the flush errors, esp_lvgl_port never signals flush-ready
+    // (it only does so from the trans-done callback) and LVGL spins
+    // forever in wait_for_flushing - frozen watch, task_wdt spam.
+    // 4 rows x 410 px x 2 B = 3.3 KB per bounce allocation: small enough
+    // to be satisfied from the CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL pool
+    // (32 KB, kept out of the general heap exactly for internal-only
+    // allocations) even in a badly fragmented heap. Cost vs 12-row chunks:
+    // ~80 extra transactions per full-screen flush, a few ms at 80 MHz.
     const spi_bus_config_t buscfg = CO5300_PANEL_BUS_QSPI_CONFIG(
         LCD_QSPI_PCLK, LCD_QSPI_D0, LCD_QSPI_D1, LCD_QSPI_D2, LCD_QSPI_D3,
-        LCD_H_RES * 12 * sizeof(uint16_t)
+        LCD_H_RES * 4 * sizeof(uint16_t)
     );
     ESP_ERROR_CHECK(spi_bus_initialize(LCD_HOST, &buscfg, SPI_DMA_CH_AUTO));
 
@@ -245,7 +315,7 @@ esp_err_t board_display_init(esp_lcd_panel_handle_t *panel_handle, esp_lcd_panel
     // PSRAM fast enough to sustain the 80 MHz QSPI clock: enabling
     // flags.psram_dma_direct instead causes continuous "DMA TX underflow").
     // The internal bounce buffer lives as long as its transaction is
-    // queued, so keep only ONE transaction in flight (1 x 24.6 KB) -
+    // queued, so keep only ONE transaction in flight (1 x chunk) -
     // anything more multiplies peak internal-RAM use and breaks under
     // Wi-Fi/BLE pressure.
     io_config.trans_queue_depth = 1;

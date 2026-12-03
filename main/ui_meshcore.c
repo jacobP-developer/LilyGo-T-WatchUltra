@@ -765,7 +765,7 @@ static void refresh_timer_cb(lv_timer_t *timer)
         s_last_revision = revision;
         ESP_LOGD(TAG, "Revision changed: %u", (unsigned)revision);
 
-        if (!lvgl_port_lock(0)) {
+        if (!lvgl_port_lock(200)) {
             return;
         }
 

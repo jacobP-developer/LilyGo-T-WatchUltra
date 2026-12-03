@@ -37,7 +37,10 @@ typedef void (*net_state_cb_t)(const net_state_t *state, void *user_ctx);
 // (No radio work happens here.)
 esp_err_t network_init(net_state_cb_t cb, void *user_ctx);
 
-// Turn Wi-Fi on and run an active scan (or turn it off).
+// Turn Wi-Fi on and run an active scan (or turn it off). ASYNC: posts to
+// the net worker and returns at once, so it is safe to call from LVGL
+// touch callbacks (the driver calls can take hundreds of ms under RF
+// load). Progress arrives through the state callback and the Logs console.
 esp_err_t network_wifi_toggle(void);
 
 // Turn Wi-Fi off unconditionally (no-op when already off).
@@ -49,7 +52,8 @@ esp_err_t network_wifi_stop(void);
 esp_err_t network_wifi_suspend(void);
 
 // Run a scan without dropping an existing connection (starts Wi-Fi if
-// it is off). Results arrive through the state callback as usual.
+// it is off). ASYNC: posts to the net worker; results arrive through the
+// state callback as usual.
 esp_err_t network_wifi_scan_request(void);
 
 // Turn BLE on and start advertising (or turn it off).

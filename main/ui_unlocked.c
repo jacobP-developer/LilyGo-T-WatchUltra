@@ -304,6 +304,18 @@ static bool button_tap_check(lv_event_t *e)
         ESP_LOGD(UI_TAG, "Swipe over button - click ignored");
         return false;
     }
+    // Fast-flick guard: a swipe can complete press -> release inside one
+    // indev period, so no PRESSING event ever fires and s_press_moved is
+    // still false. Recompute the distance at click time; if the finger
+    // travelled beyond the slop, treat it as a swipe.
+    lv_point_t now;
+    lv_indev_get_point(lv_indev_active(), &now);
+    int dx = now.x - s_press_pt.x;
+    int dy = now.y - s_press_pt.y;
+    if (dx * dx + dy * dy > BTN_PRESS_SLOP_PX * BTN_PRESS_SLOP_PX) {
+        ESP_LOGD(UI_TAG, "Fast flick over button - click ignored");
+        return false;
+    }
     return true;
 }
 
@@ -338,6 +350,7 @@ static void app_button_cb(lv_event_t *e)
         ui_shade_open();
         break;
     case 100: // "NFC Read" (NFC & LoRa page)
+    case 101: // "NFC Write" (NFC & LoRa page) - full NFC page has both
         ui_pages_open_nfc();
         break;
     case 103: // "LoRa Msg" (NFC & LoRa page)
@@ -357,11 +370,15 @@ static void app_button_cb(lv_event_t *e)
 }
 
 // Called from the Wi-Fi event task / NimBLE host task: take the LVGL lock
-// before touching any label.
+// before touching any label. Bounded wait: this runs on the net worker,
+// which serialises all Wi-Fi event processing - an unbounded wait here
+// would wedge the whole network layer whenever the LVGL task is briefly
+// busy (e.g. mid-render). A skipped refresh is refreshed by the next
+// state change instead.
 static void net_state_cb(const net_state_t *st, void *ctx)
 {
     (void)ctx;
-    if (lvgl_port_lock(0)) {
+    if (lvgl_port_lock(200)) {
         if (s_wifi_btn_label) {
             if (!st->wifi_active) {
                 lv_label_set_text(s_wifi_btn_label, "Wi-Fi: Off");
@@ -586,10 +603,10 @@ static lv_obj_t *create_nfc_lora_page(lv_obj_t *parent)
     // the red Repeater placeholder moved to its old slot.
     const char *icons[] = { "RD", "WR", "CL", "MSG", "CHN", "MESH", "GPS", "RPT", "CFG" };
     const char *labels[] = { "NFC Read", "NFC Write", "Clone", "LoRa Msg", "Channels", "MeshCore", "GPS", "Repeater", "Settings" };
-    // Functional: NFC Read, LoRa Msg, Channels (LoRa page), MeshCore
-    // chat, GPS (on-board MIA-M10Q) and Settings. The red-tinted
-    // buttons are placeholders (see create_app_button).
-    bool func[] = { true, false, false, true, true, true, true, false, true };
+    // Functional: NFC Read, NFC Write (write lives on the NFC page),
+    // LoRa Msg, Channels (LoRa page), MeshCore chat, GPS and Settings.
+    // The red-tinted buttons are placeholders (see create_app_button).
+    bool func[] = { true, true, false, true, true, true, true, false, true };
 
     for (int i = 0; i < 9; i++) {
         lv_obj_t *btn = create_app_button(grid, icons[i], labels[i], 100 + i, func[i]);

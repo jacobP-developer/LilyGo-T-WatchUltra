@@ -31,6 +31,21 @@ esp_err_t board_i2c_add_device(uint8_t addr, i2c_master_dev_handle_t *out);
 // BHI260AP smart-sensor power rail (AXP2101 ALDO4, 1.8 V). Off at boot.
 void board_sensor_rail(bool on);
 
+// GNSS power rail (AXP2101 BLDO1, 3.3 V). The MIA-M10Q needs this enabled
+// before it will emit NMEA. Off at boot.
+void board_gnss_rail(bool on);
+
+// NFC power rail (AXP2101 DLDO1, 3.3 V). Keep on while the shared SPI bus
+// is in use; an unpowered NFC chip pulls the bus down (LoRa stops answering).
+void board_nfc_rail(bool on);
+
+// SD card power rail (AXP2101 ALDO1, 3.3 V). Power only when a card is
+// detected; unpowered inserted cards pull the shared SPI bus down.
+void board_sd_rail(bool on);
+
+// Read an XL9555 input port (0 or 1); used for the SD card insert detect.
+esp_err_t board_xl9555_read_input(int port, uint8_t *val);
+
 // AXP2101 register access (PWR-button IRQ latch etc.).
 esp_err_t board_axp_read_reg(uint8_t reg, uint8_t *val);
 esp_err_t board_axp_write_reg(uint8_t reg, uint8_t val);

@@ -2,6 +2,7 @@
 #include "ble_spam.h"
 #include "opsec.h"
 #include "ui_unlocked.h"
+#include "wifi_tools.h"
 
 #include "esp_check.h"
 #include "esp_event.h"
@@ -98,7 +99,22 @@ typedef enum {
     NET_EVT_GOT_IP,
 } net_evt_t;
 
+// UI-initiated radio commands. The LVGL task holds its port lock while
+// dispatching touch callbacks; running esp_wifi_start/stop/scan_start
+// directly there meant a slow driver call (congested RF, busy scan
+// teardown) froze the whole UI - every other task that needs the LVGL
+// lock, including this worker's own notify() path, queued behind it.
+// The UI now just posts a command; the worker (which owns all Wi-Fi
+// state transitions anyway) executes it.
+typedef enum {
+    NET_CMD_WIFI_TOGGLE,
+    NET_CMD_WIFI_SCAN,
+} net_cmd_t;
+
 static QueueHandle_t s_evt_queue;
+static QueueHandle_t s_cmd_queue;
+
+static esp_err_t wifi_start_impl(void);
 
 static void post_net_evt(net_evt_t evt)
 {
@@ -204,9 +220,41 @@ static void net_worker_task(void *arg)
 {
     (void)arg;
     net_evt_t evt;
+    int cmd;
     for (;;) {
-        if (xQueueReceive(s_evt_queue, &evt, portMAX_DELAY) == pdTRUE) {
+        if (xQueueReceive(s_evt_queue, &evt, pdMS_TO_TICKS(20)) == pdTRUE) {
             wifi_process_evt(evt);
+        }
+        while (s_cmd_queue &&
+               xQueueReceive(s_cmd_queue, &cmd, 0) == pdTRUE) {
+            switch (cmd) {
+            case NET_CMD_WIFI_TOGGLE:
+                if (s_state.wifi_active) {
+                    network_wifi_stop();
+                } else {
+                    wifi_start_impl();
+                }
+                break;
+            case NET_CMD_WIFI_SCAN:
+                if (!s_state.wifi_active) {
+                    wifi_start_impl();   // STA_START auto-scans
+                } else {
+                    s_wifi_busy = true;
+                    esp_err_t err = esp_wifi_scan_start(NULL, false);
+                    if (err == ESP_OK) {
+                        s_state.wifi_scanning = true;
+                        notify();
+                        ui_log_append("Wi-Fi: scan started");
+                    } else {
+                        ui_log_append("Wi-Fi: scan FAILED (%s)",
+                                      esp_err_to_name(err));
+                    }
+                    s_wifi_busy = false;
+                }
+                break;
+            default:
+                break;
+            }
         }
     }
 }
@@ -264,6 +312,18 @@ static esp_err_t wifi_ensure_inited(void)
     opsec_apply_hostname(s_sta_netif);
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    // Internal RAM is the scarce resource on this watch: the LCD flush
+    // bounces every frame through a DMA buffer allocated from it on the
+    // fly, and MeshCore and the BT controller need it too. The driver
+    // defaults are sized for throughput, not for a watch doing scans and
+    // chat - the dynamic RX pool in particular grows with AMBIENT traffic,
+    // so in a dense RF area a scan balloons it (32 x 1600 B) right when
+    // the LCD bounce allocation also needs memory. Cap every pool; the
+    // freed headroom is what keeps scans working in busy places.
+    cfg.static_rx_buf_num = 6;    // default 10  (x 1600 B)
+    cfg.dynamic_rx_buf_num = 8;   // default 32  (x 1600 B, scan-time RX)
+    cfg.dynamic_tx_buf_num = 12;  // default 32
+    cfg.mgmt_sbuf_num = 12;       // default 32  (min 6, max 32)
     ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "esp_wifi_init failed");
 
     ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
@@ -277,104 +337,127 @@ static esp_err_t wifi_ensure_inited(void)
 
 esp_err_t network_wifi_stop(void)
 {
-    if (!s_state.wifi_active) {
-        return ESP_OK;
-    }
-    if (s_wifi_busy) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    s_wifi_busy = true;
-
-    ESP_LOGI(TAG, "Wi-Fi stopping");
-    esp_err_t err = esp_wifi_stop();
-    if (err == ESP_OK) {
-        s_state.wifi_active = false;
-        s_state.wifi_scanning = false;
-        s_state.wifi_ap_count = 0;
-        s_state.wifi_connecting = false;
-        s_state.wifi_connected = false;
-        s_state.wifi_connect_failed = false;
-        s_state.wifi_ip[0] = '\0';
-        ui_log_append("Wi-Fi: off");
-        notify();
-    }
-
-    s_wifi_busy = false;
-    return err;
-}
-
-// Full suspend: stop the radio AND de-init the driver so its internal
-// buffers (~100 KB) are actually returned to the heap. esp_wifi_stop()
-// alone keeps them allocated (observed: only ~36 KB internal free right
-// after a "Wi-Fi stopping" log - not enough for the BT controller plus
-// the display DMA bounce buffer).
-esp_err_t network_wifi_suspend(void)
-{
     if (!s_wifi_inited) {
         return ESP_OK;
     }
     if (s_wifi_busy) {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t err = network_wifi_stop();
-    if (err != ESP_OK) {
-        return err;
+    s_wifi_busy = true;
+
+    // Raw TX tools (deauth/beacon) must be fully quiesced before the
+    // driver is torn down: stopping while a raw frame is in flight or
+    // sniffer mode is still enabled deadlocks it.
+    wifi_tools_stop_all();
+
+    if (s_state.wifi_active) {
+        ESP_LOGI(TAG, "Wi-Fi stopping");
+        esp_wifi_stop();
     }
+
+    // Release the driver completely, not just esp_wifi_stop(): a stopped
+    // driver keeps its buffers (~100 KB of internal RAM) allocated, which
+    // starved everything else - MeshCore failed with ESP_ERR_NO_MEM and
+    // the LCD flush's internal DMA bounce allocation failed, hanging the
+    // LVGL task (watch frozen until power cycle). Re-init on the next
+    // start takes well under a second and is handled by
+    // wifi_ensure_inited().
     esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
                                  wifi_event_handler);
-    err = esp_wifi_deinit();
+    esp_err_t err = esp_wifi_deinit();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_deinit failed: %s", esp_err_to_name(err));
-        return err;
     }
     s_wifi_inited = false;
     if (s_sta_netif != NULL) {
-        esp_netif_destroy(s_sta_netif);
+        // Use the official counterpart of esp_netif_create_default_wifi_sta(),
+        // NOT bare esp_netif_destroy(): esp_wifi_stop() raises
+        // WIFI_EVENT_STA_STOP, whose DEFAULT handler (registered at netif
+        // creation) posts an async stop to the lwIP tcpip thread. If that
+        // event is still queued in the esp_event task when the netif is
+        // freed, the handler runs late and tcpip dereferences a freed
+        // esp_netif -> LoadProhibited crash in the tcpip thread right after
+        // "wifi:Deinit lldesc rx mblock". destroy_default_wifi unregisters
+        // those default handlers first (esp_event resolves handlers at
+        // dispatch time, so a queued-but-undelivered event finds nothing),
+        // detaches the driver glue, then destroys the netif in lwIP context.
+        esp_netif_destroy_default_wifi(s_sta_netif);
         s_sta_netif = NULL;
     }
-    ESP_LOGI(TAG, "Wi-Fi suspended (driver de-initialised)");
+
+    s_state.wifi_active = false;
+    s_state.wifi_scanning = false;
+    s_state.wifi_ap_count = 0;
+    s_state.wifi_connecting = false;
+    s_state.wifi_connected = false;
+    s_state.wifi_connect_failed = false;
+    s_state.wifi_ip[0] = '\0';
+    ui_log_append("Wi-Fi: off");
+    notify();
+
+    s_wifi_busy = false;
     return ESP_OK;
+}
+
+// Full suspend used to be a separate "stop + de-init" path; stopping now
+// always releases the driver (see network_wifi_stop), so this is just an
+// alias kept for the existing callers (BLE spam, power management).
+esp_err_t network_wifi_suspend(void)
+{
+    return network_wifi_stop();
+}
+
+// Actual start sequence. Runs on the net worker (via the command queue)
+// or synchronously from network_wifi_suspend's power paths - never on the
+// LVGL task with its port lock held (see net_cmd_t).
+static esp_err_t wifi_start_impl(void)
+{
+    esp_err_t err = ESP_OK;
+    // The BT controller + Wi-Fi driver together exceed the internal RAM
+    // this build can spare - enabling both at once exhausted internal
+    // memory (LVGL flush buffers failed to allocate). Enforce
+    // one-radio-at-a-time.
+    if (s_state.ble_active) {
+        ui_log_append("Wi-Fi: stopping BLE (one radio at a time)");
+        network_ble_stop();
+    }
+    // BLE spam keeps NimBLE resident; give the controller back first.
+    if (ble_spam_is_resident()) {
+        ui_log_append("Wi-Fi: releasing BLE spam stack");
+        ble_spam_release_radio();
+    }
+    err = wifi_ensure_inited();
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Wi-Fi initialising (network stack init called)");
+        ui_log_append("Wi-Fi: initialising");
+        err = esp_wifi_start();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Wi-Fi start failed: %s", esp_err_to_name(err));
+        ui_log_append("Wi-Fi: start FAILED (%s)", esp_err_to_name(err));
+    }
+    return err;
 }
 
 esp_err_t network_wifi_toggle(void)
 {
-    if (s_state.wifi_active) {
-        return network_wifi_stop();
+    // Posts the toggle to the net worker and returns immediately: the
+    // caller (LVGL touch callback) holds the LVGL port lock, and blocking
+    // on esp_wifi_start/stop there froze the whole UI whenever the driver
+    // was slow (busy RF). State changes reach the UI via the net_state_cb
+    // callback and the Logs console instead.
+    if (s_cmd_queue == NULL) {
+        // Pre-init fallback (queue not created yet): run synchronously.
+        if (s_state.wifi_active) {
+            return network_wifi_stop();
+        }
+        s_wifi_busy = true;
+        esp_err_t err = wifi_start_impl();
+        s_wifi_busy = false;
+        return err;
     }
-    if (s_wifi_busy) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    s_wifi_busy = true;
-
-    esp_err_t err = ESP_OK;
-    {
-        // The BT controller + Wi-Fi driver together exceed the internal RAM
-        // this build can spare - enabling both at once exhausted internal
-        // memory (LVGL flush buffers failed to allocate). Enforce
-        // one-radio-at-a-time.
-        if (s_state.ble_active) {
-            ui_log_append("Wi-Fi: stopping BLE (one radio at a time)");
-            network_ble_stop();
-        }
-        // BLE spam keeps NimBLE resident; give the controller back first.
-        if (ble_spam_is_resident()) {
-            ui_log_append("Wi-Fi: releasing BLE spam stack");
-            ble_spam_release_radio();
-        }
-        err = wifi_ensure_inited();
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "Wi-Fi initialising (network stack init called)");
-            ui_log_append("Wi-Fi: initialising");
-            err = esp_wifi_start();
-        }
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Wi-Fi start failed: %s", esp_err_to_name(err));
-            ui_log_append("Wi-Fi: start FAILED (%s)", esp_err_to_name(err));
-        }
-    }
-
-    s_wifi_busy = false;
-    return err;
+    int cmd = NET_CMD_WIFI_TOGGLE;
+    return xQueueSend(s_cmd_queue, &cmd, 0) == pdTRUE ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
 // ------------------------------------------------------------
@@ -468,25 +551,14 @@ bool network_wifi_is_active(void)
 }
 
 // Re-scan without dropping an existing connection (starts Wi-Fi if off).
+// Posts to the net worker - must not block the LVGL task (see net_cmd_t).
 esp_err_t network_wifi_scan_request(void)
 {
-    if (s_wifi_busy) {
+    if (s_cmd_queue == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (!s_state.wifi_active) {
-        return network_wifi_toggle(); // start + auto-scan
-    }
-    s_wifi_busy = true;
-    esp_err_t err = esp_wifi_scan_start(NULL, false);
-    if (err == ESP_OK) {
-        s_state.wifi_scanning = true;
-        notify();
-        ui_log_append("Wi-Fi: scan started");
-    } else {
-        ui_log_append("Wi-Fi: scan FAILED (%s)", esp_err_to_name(err));
-    }
-    s_wifi_busy = false;
-    return err;
+    int cmd = NET_CMD_WIFI_SCAN;
+    return xQueueSend(s_cmd_queue, &cmd, 0) == pdTRUE ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
 esp_err_t network_wifi_forget(void)
@@ -701,6 +773,10 @@ esp_err_t network_init(net_state_cb_t cb, void *user_ctx)
     // LVGL rebuilds never run on the ~2.3 KB sys_evt task.
     s_evt_queue = xQueueCreate(8, sizeof(net_evt_t));
     if (s_evt_queue == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    s_cmd_queue = xQueueCreate(4, sizeof(int));
+    if (s_cmd_queue == NULL) {
         return ESP_ERR_NO_MEM;
     }
     if (xTaskCreate(net_worker_task, "net_work", 6144, NULL, 5, NULL) != pdPASS) {

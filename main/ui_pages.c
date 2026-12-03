@@ -9,6 +9,7 @@
 #include "network_ctl.h"
 #include "opsec.h"
 #include "power_ctl.h"
+#include "sd_ctl.h"
 #include "time_ctl.h"
 #include "ui_meshcore.h"
 #include "ui_unlocked.h"
@@ -1222,6 +1223,8 @@ static void create_lora_page(void)
 static lv_obj_t *s_nfc_status;
 static lv_obj_t *s_nfc_uid;
 static lv_obj_t *s_nfc_info;
+static lv_obj_t *s_nfc_sd;       // SD card / storage line
+static lv_obj_t *s_nfc_nosd;     // centered "No SD card" notice
 
 static void nfc_read_cb(lv_event_t *e)
 {
@@ -1233,19 +1236,56 @@ static void nfc_read_cb(lv_event_t *e)
     }
 }
 
+static void nfc_write_cb(lv_event_t *e)
+{
+    (void)e;
+    if (nfc_ctl_write_async() == ESP_OK && s_nfc_status) {
+        lv_label_set_text(s_nfc_status, "Writing... hold blank NTAG near back");
+    } else if (s_nfc_status) {
+        lv_label_set_text(s_nfc_status, "NFC chip not detected");
+    }
+}
+
 static void nfc_refresh(void)
 {
+    // SD storage state (dump persistence) - updates live with the slot.
+    if (s_nfc_sd) {
+        switch (sd_ctl_state()) {
+        case SD_STATE_MOUNTED:
+            lv_label_set_text(s_nfc_sd, "Storage: SD card mounted");
+            break;
+        case SD_STATE_ERROR:
+            lv_label_set_text(s_nfc_sd, "Storage: SD card error (FAT32 only)");
+            break;
+        default:
+            lv_label_set_text(s_nfc_sd, "Storage: none - dumps kept in RAM");
+            break;
+        }
+    }
+    if (s_nfc_nosd) {
+        if (sd_ctl_state() == SD_STATE_NO_CARD) {
+            lv_label_set_text(s_nfc_nosd, "No SD card in");
+        } else {
+            lv_label_set_text(s_nfc_nosd, "");
+        }
+    }
+
     nfc_card_t c = nfc_ctl_get();
     if (c.in_progress) {
         if (s_nfc_status) {
-            lv_label_set_text(s_nfc_status, "Reading...");
+            lv_label_set_text(s_nfc_status, c.writing ? "Writing..." : "Reading...");
         }
         return;
     }
     if (s_nfc_status) {
-        lv_label_set_text(s_nfc_status, nfc_ctl_ready()
-                                            ? "Idle - tap Read, hold a card"
-                                            : "ST25R3916 not detected");
+        const char *err = nfc_ctl_last_error();
+        if (err[0] != '\0') {
+            lv_label_set_text(s_nfc_status, err);
+        } else {
+            lv_label_set_text(s_nfc_status, nfc_ctl_ready()
+                                                ? "Idle - tap Read, hold a card"
+                                                : "ST25R3916 not detected");
+        }
     }
     if (s_nfc_uid) {
         if (c.valid) {
@@ -1260,8 +1300,13 @@ static void nfc_refresh(void)
     }
     if (s_nfc_info) {
         if (c.valid) {
-            lv_label_set_text_fmt(s_nfc_info, "ATQA 0x%04X   SAK 0x%02X   %d-byte UID",
-                                  c.atqa, c.sak, c.uid_len);
+            lv_label_set_text_fmt(s_nfc_info,
+                                  "%s   ATQA 0x%04X   SAK 0x%02X   %d-byte UID%s",
+                                  c.type, c.atqa, c.sak, c.uid_len,
+                                  c.dump_len > 0
+                                      ? (c.dumped_to_sd ? "   dump saved"
+                                                        : "   dump (RAM)")
+                                      : "");
         } else {
             lv_label_set_text(s_nfc_info, "");
         }
@@ -1277,14 +1322,34 @@ static void create_nfc_page(void)
     lv_obj_set_style_text_color(s_nfc_status, lv_color_make(160, 160, 160), 0);
     lv_label_set_text(s_nfc_status, "Idle");
 
-    lv_obj_t *read = lv_button_create(s_nfc_page);
-    lv_obj_set_size(read, 220, 44);
+    // Row: Read + Write buttons.
+    lv_obj_t *row = lv_obj_create(s_nfc_page);
+    lv_obj_set_size(row, LCD_H_RES - 64, 52);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+    lv_obj_set_style_pad_all(row, 0, 0);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *read = lv_button_create(row);
+    lv_obj_set_size(read, 180, 44);
     lv_obj_set_style_bg_color(read, lv_color_make(0, 90, 0), 0);
     lv_obj_add_event_cb(read, nfc_read_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *read_lbl = lv_label_create(read);
     lv_obj_set_style_text_font(read_lbl, &lv_font_montserrat_14, 0);
     lv_label_set_text(read_lbl, "Read card UID");
     lv_obj_center(read_lbl);
+
+    lv_obj_t *write = lv_button_create(row);
+    lv_obj_set_size(write, 180, 44);
+    lv_obj_set_style_bg_color(write, lv_color_make(30, 60, 120), 0);
+    lv_obj_add_event_cb(write, nfc_write_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *write_lbl = lv_label_create(write);
+    lv_obj_set_style_text_font(write_lbl, &lv_font_montserrat_14, 0);
+    lv_label_set_text(write_lbl, "Write last dump");
+    lv_obj_center(write_lbl);
 
     lv_obj_t *uid_title = lv_label_create(s_nfc_page);
     lv_obj_set_style_text_font(uid_title, &lv_font_montserrat_14, 0);
@@ -1297,9 +1362,23 @@ static void create_nfc_page(void)
     lv_label_set_text(s_nfc_uid, "--");
 
     s_nfc_info = lv_label_create(s_nfc_page);
+    lv_obj_set_width(s_nfc_info, LCD_H_RES - 64);
+    lv_label_set_long_mode(s_nfc_info, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_font(s_nfc_info, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_nfc_info, lv_color_make(160, 160, 160), 0);
     lv_label_set_text(s_nfc_info, "");
+
+    s_nfc_sd = lv_label_create(s_nfc_page);
+    lv_obj_set_style_text_font(s_nfc_sd, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_nfc_sd, lv_color_make(150, 150, 150), 0);
+    lv_label_set_text(s_nfc_sd, "Storage: --");
+
+    // Centered notice when the SD slot is empty (user-visible storage state).
+    s_nfc_nosd = lv_label_create(s_nfc_page);
+    lv_obj_set_style_text_font(s_nfc_nosd, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(s_nfc_nosd, lv_color_make(220, 140, 60), 0);
+    lv_label_set_text(s_nfc_nosd, "");
+    lv_obj_align(s_nfc_nosd, LV_ALIGN_CENTER, 0, 60);
 }
 
 // ------------------------------------------------------------
@@ -1528,6 +1607,12 @@ static void beacon_stop_cb(lv_event_t *e)
     ui_log_append("Beacon: stopped");
 }
 
+static void rescan_ssid_cb(lv_event_t *e)
+{
+    (void)e;
+    network_wifi_scan_request();
+}
+
 static void beacon_count_cb(lv_event_t *e)
 {
     uint8_t copies = (uint8_t)(intptr_t)lv_event_get_user_data(e);
@@ -1542,7 +1627,18 @@ static void beacon_count_cb(lv_event_t *e)
         ui_log_append("Beacon: started (%u x per SSID)", copies);
         page_show(s_beacon_page);
     } else {
+        // Surface the failure where the user is looking - the Logs page
+        // entry alone left the count page looking frozen.
         ui_log_append("Beacon: start failed (%s)", esp_err_to_name(err));
+        if (s_beacon_count_title) {
+            if (err == ESP_ERR_INVALID_STATE) {
+                lv_label_set_text(s_beacon_count_title,
+                                  "Wi-Fi is off - turn it on, then retry");
+            } else {
+                lv_label_set_text_fmt(s_beacon_count_title,
+                                      "Start failed (%s)", esp_err_to_name(err));
+            }
+        }
     }
 }
 
@@ -1657,13 +1753,26 @@ static void create_beacon_pages(void)
     // 2) SSID list page.
     s_beacon_ssid_page = create_sub_page("Beacon - SSID");
     s_beacon_ssid_list = lv_obj_create(s_beacon_ssid_page);
-    lv_obj_set_size(s_beacon_ssid_list, LCD_H_RES - 32, LCD_V_RES - 120);
+    lv_obj_set_size(s_beacon_ssid_list, LCD_H_RES - 32, LCD_V_RES - 180);
     lv_obj_set_style_bg_color(s_beacon_ssid_list, lv_color_black(), 0);
     lv_obj_set_style_border_width(s_beacon_ssid_list, 0, 0);
     lv_obj_set_style_pad_all(s_beacon_ssid_list, 8, 0);
     lv_obj_set_scroll_dir(s_beacon_ssid_list, LV_DIR_VER);
     lv_obj_set_flex_flow(s_beacon_ssid_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(s_beacon_ssid_list, 6, 0);
+
+    // Manual re-scan: an empty or stale list is always recoverable, and a
+    // fresh scan also runs when Wi-Fi was just turned on from here.
+    lv_obj_t *rescan = lv_button_create(s_beacon_ssid_page);
+    lv_obj_set_size(rescan, 160, 44);
+    lv_obj_align(rescan, LV_ALIGN_BOTTOM_MID, 0, -8);
+    lv_obj_set_style_bg_color(rescan, lv_color_make(40, 70, 40), 0);
+    lv_obj_set_style_radius(rescan, 10, 0);
+    lv_obj_add_event_cb(rescan, rescan_ssid_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *rescan_lbl = lv_label_create(rescan);
+    lv_obj_set_style_text_font(rescan_lbl, &lv_font_montserrat_16, 0);
+    lv_label_set_text(rescan_lbl, "Rescan");
+    lv_obj_center(rescan_lbl);
 
     // 3) Copy-count page (1 / 5 / 32 / 64).
     s_beacon_count_page = create_sub_page("Beacon - Copies");
@@ -1929,7 +2038,12 @@ static void pages_timer_cb(lv_timer_t *t)
     if (s_deauth_page && !lv_obj_has_flag(s_deauth_page, LV_OBJ_FLAG_HIDDEN)) {
         deauth_refresh();
     }
-    if (s_beacon_page && !lv_obj_has_flag(s_beacon_page, LV_OBJ_FLAG_HIDDEN)) {
+    // Keep the beacon pages current while any of them is on screen. The
+    // SSID list lives on its own sub-page (page_show hides the mode page
+    // then), so checking only s_beacon_page left the list stuck on
+    // "Scanning..." forever.
+    if ((s_beacon_page && !lv_obj_has_flag(s_beacon_page, LV_OBJ_FLAG_HIDDEN)) ||
+        (s_beacon_ssid_page && !lv_obj_has_flag(s_beacon_ssid_page, LV_OBJ_FLAG_HIDDEN))) {
         beacon_refresh();
     }
     if (s_blespam_page && !lv_obj_has_flag(s_blespam_page, LV_OBJ_FLAG_HIDDEN)) {

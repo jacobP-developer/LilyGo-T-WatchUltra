@@ -15,11 +15,21 @@
 #include "nfc_ctl.h"
 #include "opsec.h"
 #include "power_ctl.h"
+#include "sd_ctl.h"
 #include "time_ctl.h"
 #include "ui_locked.h"
 #include "ui_unlocked.h"
 
 static const char *TAG = "MAIN";
+
+// NOTE: a vtable-wrapper around the panel (to guard against LCD flush
+// failures causing an LVGL hang) is NOT possible here: the CO5300 driver
+// recovers its private panel struct from the handle via __containerof(),
+// so any wrapper struct reads garbage past the public esp_lcd_panel_t and
+// crashes (LoadProhibited in panel_co5300_swap_xy). Flush-failure
+// robustness is instead handled by the memory fixes in network_ctl.c
+// (full Wi-Fi deinit + capped driver buffers), which remove the
+// internal-RAM exhaustion that made flushes fail in the first place.
 
 // ------------------------------------------------------------
 // Wake-from-shutdown gate.
@@ -105,7 +115,8 @@ void app_main(void)
     // coincided with input appearing dead; not worth the risk.
     ESP_ERROR_CHECK(lvgl_port_init(&port_cfg));
 
-    // 5. Attach display to LVGL
+    // 5. Attach display to LVGL (the raw panel handle; power_ctl keeps the
+    //    same one for brightness/sleep control).
     lvgl_port_display_cfg_t disp_cfg = {
         .io_handle = io_handle,
         .panel_handle = panel_handle,
@@ -211,6 +222,9 @@ void app_main(void)
     if (nfc_ctl_init() != ESP_OK) {
         ESP_LOGW(TAG, "NFC init failed - NFC page inactive");
     }
+
+    // 10. SD card detect/mount worker (XL9555 P12 -> ALDO1 rail -> FAT).
+    sd_ctl_init();
 
     ESP_LOGI(TAG, "UI running (%s).", boot_unlocked ? "unlocked" : "locked");
 }

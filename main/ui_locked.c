@@ -311,6 +311,10 @@ static void pin_open(void)
     lv_obj_set_style_bg_opa(s_pin_overlay, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_pin_overlay, 0, 0);
     lv_obj_set_style_radius(s_pin_overlay, 0, 0);
+    // Zero the theme card padding: the keypad grid is positioned with
+    // absolute coordinates computed for the full 410-px width, and the
+    // default padding inset the whole hidden UI (right + down).
+    lv_obj_set_style_pad_all(s_pin_overlay, 0, 0);
     lv_obj_clear_flag(s_pin_overlay, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_move_foreground(s_pin_overlay);
 
@@ -321,7 +325,8 @@ static void pin_open(void)
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, LS_SAFE_T + 18);
 
     // Entered-digit dots (drawn, not glyphs - the built-in fonts have no
-    // reliable bullet glyph).
+    // reliable bullet glyph). Four 16-px dots with 8-px gaps: span 88 px,
+    // so start at -44 to centre the row on the screen's mid-line.
     for (int i = 0; i < PIN_DIGITS; i++) {
         lv_obj_t *dot = lv_obj_create(s_pin_overlay);
         lv_obj_remove_style_all(dot);
@@ -329,7 +334,7 @@ static void pin_open(void)
         lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(dot, lv_color_make(60, 60, 60), 0);
-        lv_obj_align(dot, LV_ALIGN_TOP_MID, -36 + i * 24, LS_SAFE_T + 58);
+        lv_obj_align(dot, LV_ALIGN_TOP_MID, -44 + i * 24, LS_SAFE_T + 58);
         s_pin_dots[i] = dot;
     }
 
@@ -540,6 +545,12 @@ void ui_locked_init(void)
     lv_obj_set_pos(s_scr, 0, 0);
     lv_obj_set_style_bg_color(s_scr, lv_color_black(), 0);
     lv_obj_set_style_border_width(s_scr, 0, 0);
+    // The default theme styles plain lv_obj containers with a "card" style
+    // that includes large padding. Left in place, every child aligned
+    // inside this container (wallpaper, safe area, PIN overlay) is inset
+    // by that padding - the whole locked UI sits off-centre (shifted right
+    // and up relative to the wallpaper's centred clock rings).
+    lv_obj_set_style_pad_all(s_scr, 0, 0);
     lv_obj_clear_flag(s_scr, LV_OBJ_FLAG_SCROLLABLE);
 
     // Temporary wallpaper (generated from testingWallpaper.svg), behind
@@ -555,6 +566,9 @@ void ui_locked_init(void)
     lv_obj_set_pos(safe, LS_SAFE_X, LS_SAFE_T);
     lv_obj_set_style_bg_opa(safe, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(safe, 0, 0);
+    // Zero the theme card padding too: the tileview and its clock labels
+    // centre against this container's content area.
+    lv_obj_set_style_pad_all(safe, 0, 0);
     lv_obj_clear_flag(safe, LV_OBJ_FLAG_SCROLLABLE);
 
     s_tv = lv_tileview_create(safe);
@@ -567,18 +581,21 @@ void ui_locked_init(void)
     lv_obj_set_style_bg_opa(s_tile_home, LV_OPA_TRANSP, 0);
     lv_obj_set_style_bg_opa(s_tile_set, LV_OPA_TRANSP, 0);
 
-    // Home tile: clock, date, battery + steps.
+    // Home tile: clock, date, battery + steps. Clock and date are centred
+    // on the wallpaper's clock rings (screen centre, 205/251): same
+    // treatment as the unlocked home page (CENTER with a small vertical
+    // offset for each line).
     s_time_label = lv_label_create(s_tile_home);
     lv_obj_set_style_text_font(s_time_label, &lv_font_montserrat_48, 0);
     lv_obj_set_style_text_color(s_time_label, lv_color_white(), 0);
     lv_label_set_text(s_time_label, "--:--");
-    lv_obj_align(s_time_label, LV_ALIGN_TOP_MID, 0, 96);
+    lv_obj_align(s_time_label, LV_ALIGN_CENTER, 0, -30);
 
     s_date_label = lv_label_create(s_tile_home);
     lv_obj_set_style_text_font(s_date_label, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(s_date_label, lv_color_make(190, 190, 190), 0);
     lv_label_set_text(s_date_label, "--");
-    lv_obj_align(s_date_label, LV_ALIGN_TOP_MID, 0, 156);
+    lv_obj_align(s_date_label, LV_ALIGN_CENTER, 0, 30);
 
     s_batt_label = lv_label_create(s_tile_home);
     lv_obj_set_style_text_font(s_batt_label, &lv_font_montserrat_16, 0);

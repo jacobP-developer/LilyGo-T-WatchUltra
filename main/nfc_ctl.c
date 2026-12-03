@@ -1,63 +1,44 @@
 #include "nfc_ctl.h"
 #include "board_config.h"
 #include "board_init.h"
+#include "sd_ctl.h"
 
-#include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include <string.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "platform.h"
+#include "rfal_nfc.h"
+#include "rfal_t2t.h"
 
 // ------------------------------------------------------------
-// ST25R3916 reader, ISO14443A @ 106 kbps, UID (anti-collision)
-// read on demand. SPI framing: write = reg, read = reg|0x40
-// (data returned on the next byte), direct command = cmd|0xC0,
-// FIFO load = 0x80, FIFO read = 0x9F.
+// ST25R3916 poller driven by ST's RFAL. NFC operations run on the
+// "nfc" worker task; RFAL's interrupt bookkeeping runs on the small
+// "nfc_irq" task created by the platform layer.
 // ------------------------------------------------------------
 
 static const char *TAG = "NFC";
 
-// --- Registers ----------------------------------------------
-#define R_OP_CONTROL        0x02 // en=0x80 tx_en=0x08 rx_en=0x40 en_fd_c1/c0=0x02/0x01
-#define R_MODE_DEF          0x03 // mode 0x08 = ISO14443A
-#define R_BIT_RATE          0x04 // 0x00 = 106 kbps
-#define R_ISO14443A_SETTINGS 0x05 // bit0 antcl
-#define R_AUX_DEF           0x0A
-#define R_IRQ_MAIN          0x1A // l_osc=0x80 l_rxs=0x20 l_rxe=0x10 l_txe=0x08
-#define R_IRQ_TIMER_NFC     0x1B // l_dct=0x80 l_cac=0x04 l_cat=0x02
-#define R_FIFO_STATUS1      0x1E
-#define R_FIFO_STATUS2      0x1F // bits[5:0]: bytes in FIFO
-#define R_NUM_TX_BYTES1     0x22
-#define R_NUM_TX_BYTES2     0x23
-#define R_AUX_DISPLAY       0x31 // osc_ok=0x10
-#define R_IC_IDENTITY       0x3F
+#define NFC_DUMP_MAX   512   // bytes of T2T data kept (128 pages)
+#define NFC_DISCOVER_TIMEOUT_MS 4000
 
-// --- Direct commands ----------------------------------------
-#define C_SET_DEFAULT           0xC1
-#define C_STOP                  0xC2
-#define C_TX_WITH_CRC           0xC4
-#define C_TX_REQA               0xC6
-#define C_NFC_INITIAL_FIELD_ON  0xC8
-#define C_ADJUST_REGULATORS     0xD6
-#define C_RESET_RX_GAIN         0xD5
-#define C_CLEAR_FIFO            0xDB
-#define C_RC_CAL                0xEA
-
-#define IRQ_L_OSC 0x80
-#define IRQ_L_RXS 0x20
-#define IRQ_L_RXE 0x10
-#define IRQ_L_TXE 0x08
-#define IRQ_L_DCT 0x80
-#define IRQ_L_CAC 0x04
-#define IRQ_L_CAT 0x02
-
-static spi_device_handle_t s_spi;
-static bool s_ready;
-static nfc_card_t s_card;
 static TaskHandle_t s_task;
-static volatile bool s_read_req;
+static volatile bool s_ready;
+static nfc_card_t s_card;
+static volatile int s_op;            // 0 none, 1 read, 2 write
+static char s_err[64];
+
+// Last T2T dump (pages 4..N, block-aligned from page 0). Block 0-3
+// (UID, lock bytes, capability container) are never written back.
+static uint8_t s_dump[NFC_DUMP_MAX];
+static uint16_t s_dump_len;          // bytes, multiple of 4
+static bool s_have_dump;
+static bool s_dump_on_sd;
 
 bool nfc_ctl_ready(void) { return s_ready; }
 
@@ -66,273 +47,316 @@ nfc_card_t nfc_ctl_get(void)
     return s_card;
 }
 
+static void set_err(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(s_err, sizeof(s_err), fmt, ap);
+    va_end(ap);
+}
+
 // ------------------------------------------------------------
-// SPI primitives
+// Dump storage: SD card when mounted, RAM otherwise
 // ------------------------------------------------------------
 
-static void reg_write(uint8_t reg, uint8_t val)
+static void dump_save_to_sd(void)
 {
-    uint8_t tx[2] = { reg, val };
-    spi_transaction_t t = { 0 };
-    t.length = 16;
-    t.tx_buffer = tx;
-    spi_device_polling_transmit(s_spi, &t);
-}
-
-static uint8_t reg_read(uint8_t reg)
-{
-    uint8_t tx[2] = { (uint8_t)(reg | 0x40), 0x00 };
-    uint8_t rx[2] = { 0, 0 };
-    spi_transaction_t t = { 0 };
-    t.length = 16;
-    t.tx_buffer = tx;
-    t.rxlength = 16;
-    t.rx_buffer = rx;
-    spi_device_polling_transmit(s_spi, &t);
-    return rx[1];
-}
-
-static void direct_cmd(uint8_t cmd)
-{
-    uint8_t b = (uint8_t)(cmd | 0xC0);
-    spi_transaction_t t = { 0 };
-    t.length = 8;
-    t.tx_buffer = &b;
-    spi_device_polling_transmit(s_spi, &t);
-}
-
-static void fifo_load(const uint8_t *data, size_t len)
-{
-    uint8_t tx[16];
-    if (len > sizeof(tx) - 1) {
+    s_dump_on_sd = false;
+    if (sd_ctl_state() != SD_STATE_MOUNTED || !s_have_dump) {
         return;
     }
-    tx[0] = 0x80; // FIFO load
-    memcpy(tx + 1, data, len);
-    spi_transaction_t t = { 0 };
-    t.length = (len + 1) * 8;
-    t.tx_buffer = tx;
-    spi_device_polling_transmit(s_spi, &t);
+    char path[96];
+    char hex[3 * 11];
+    for (int i = 0; i < s_card.uid_len && i < 10; i++) {
+        snprintf(hex + i * 3, 4, "%02X", s_card.uid[i]);
+    }
+    hex[s_card.uid_len * 3] = '\0';
+
+    snprintf(path, sizeof(path), "%s/nfc", sd_ctl_mount_point());
+    mkdir(path, 0775); // already-exists is fine
+    snprintf(path, sizeof(path), "%s/nfc/last_dump.bin", sd_ctl_mount_point());
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) {
+        ESP_LOGW(TAG, "cannot open %s", path);
+        return;
+    }
+    fwrite(s_dump, 1, s_dump_len, f);
+    fclose(f);
+    s_dump_on_sd = true;
+    ESP_LOGI(TAG, "dump (%u bytes) saved to %s", s_dump_len, path);
 }
 
-static size_t fifo_read(uint8_t *out, size_t max)
+static bool dump_load_from_sd(void)
 {
-    uint8_t n = reg_read(R_FIFO_STATUS2) & 0x3F;
-    if (n > max) {
-        n = max;
+    if (sd_ctl_state() != SD_STATE_MOUNTED) {
+        return false;
     }
-    if (n == 0) {
-        return 0;
+    char path[96];
+    snprintf(path, sizeof(path), "%s/nfc/last_dump.bin", sd_ctl_mount_point());
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return false;
     }
-    uint8_t tx[16] = { 0 };
-    uint8_t rx[sizeof(tx)] = { 0 };
-    tx[0] = 0x9F; // FIFO read
-    spi_transaction_t t = { 0 };
-    t.length = (n + 1) * 8;
-    t.tx_buffer = tx;
-    t.rxlength = t.length;
-    t.rx_buffer = rx;
-    spi_device_polling_transmit(s_spi, &t);
-    memcpy(out, rx + 1, n);
-    return n;
+    size_t n = fread(s_dump, 1, sizeof(s_dump), f);
+    fclose(f);
+    if (n == 0 || (n % 4) != 0) {
+        return false;
+    }
+    s_dump_len = (uint16_t)n;
+    s_have_dump = true;
+    return true;
 }
 
-// Wait for interrupt bits (poll IRQ_MAIN / IRQ_TIMER_NFC).
-static bool wait_irq(uint8_t reg, uint8_t mask, int timeout_ms)
+// ------------------------------------------------------------
+// RFAL discovery + card processing
+// ------------------------------------------------------------
+
+static rfalNfcDevice *s_active_dev;
+static rfalNfcDiscoverParam s_disc;
+
+static bool discover_card(int timeout_ms)
 {
-    for (int i = 0; i < timeout_ms; i++) {
-        if (reg_read(reg) & mask) {
+    memset(&s_disc, 0, sizeof(s_disc));
+    s_disc.compMode = RFAL_COMPLIANCE_MODE_NFC;
+    s_disc.techs2Find = RFAL_NFC_POLL_TECH_A;
+    s_disc.totalDuration = 300;
+    s_disc.devLimit = 1;
+    s_disc.maxBR = RFAL_BR_KEEP;
+    s_disc.wakeupEnabled = false;
+    s_disc.notifyCb = NULL;
+
+    if (rfalNfcDiscover(&s_disc) != ERR_NONE) {
+        set_err("discover failed");
+        return false;
+    }
+
+    int waited = 0;
+    for (;;) {
+        rfalNfcWorker();
+        rfalNfcState st = rfalNfcGetState();
+        if (rfalNfcIsDevActivated(st) &&
+            rfalNfcGetActiveDevice(&s_active_dev) == ERR_NONE &&
+            s_active_dev != NULL) {
             return true;
         }
-        vTaskDelay(1);
+        if (st >= RFAL_NFC_STATE_DEACTIVATION) {
+            break; // discovery ended without a card
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+        waited += 2;
+        if (waited > timeout_ms) {
+            break;
+        }
     }
     return false;
 }
 
-static void irq_clear(uint8_t reg, uint8_t mask)
+// Try to identify and read a Type 2 tag (NTAG21x, MIFARE Ultralight).
+// Returns bytes read into s_dump (0 if the card is not readable T2T).
+static uint16_t t2t_read_dump(void)
 {
-    reg_write(reg, mask); // writing 1s clears the bits
+    uint8_t blk[16];
+    uint16_t rcv;
+    uint16_t got = 0;
+
+    // Page 0-2: UID etc. Page 3: capability container. CC byte 2 gives
+    // the total memory size in units of 8 bytes.
+    if (rfalT2TPollerRead(3, blk, sizeof(blk), &rcv) != ERR_NONE || rcv < 16) {
+        return 0; // not T2T readable (MIFARE Classic, desfire, phone...)
+    }
+    uint16_t mem_bytes = (uint16_t)blk[2] * 8;
+    if (mem_bytes < 16 || mem_bytes > 512) {
+        mem_bytes = 144; // sane default (NTAG213-class)
+    }
+    uint16_t total_pages = mem_bytes / 4;
+
+    // Dump data pages (4..) in 16-byte (4 page) chunks.
+    for (uint8_t page = 4; page + 3 < total_pages && got < NFC_DUMP_MAX; page += 4) {
+        if (rfalT2TPollerRead(page, blk, sizeof(blk), &rcv) != ERR_NONE || rcv < 16) {
+            break; // lock/config pages hit or read failure: keep what we have
+        }
+        memcpy(s_dump + got, blk, 16);
+        got += 16;
+    }
+    return got;
 }
 
-// ------------------------------------------------------------
-// Card read sequence (ISO14443A, 106 kbps)
-// ------------------------------------------------------------
-
-static esp_err_t field_on(void)
+static void type_from_sak(uint8_t sak, uint16_t dump_len, char *out, size_t len)
 {
-    // Oscillator on.
-    reg_write(R_OP_CONTROL, 0x83); // en | en_fd_c1 | en_fd_c0
-    if (!wait_irq(R_IRQ_MAIN, IRQ_L_OSC, 10)) {
-        return ESP_ERR_TIMEOUT;
-    }
-    irq_clear(R_IRQ_MAIN, IRQ_L_OSC);
-    if (!(reg_read(R_AUX_DISPLAY) & 0x10)) {
-        return ESP_ERR_INVALID_STATE; // osc not OK
-    }
-    // Trim the regulators to the antenna load, then reset RX.
-    direct_cmd(C_ADJUST_REGULATORS);
-    if (!wait_irq(R_IRQ_TIMER_NFC, IRQ_L_DCT, 20)) {
-        return ESP_ERR_TIMEOUT;
-    }
-    irq_clear(R_IRQ_TIMER_NFC, IRQ_L_DCT);
-    direct_cmd(C_STOP);
-    direct_cmd(C_RESET_RX_GAIN);
-
-    // Collision avoidance field-on.
-    irq_clear(R_IRQ_TIMER_NFC, IRQ_L_CAC | IRQ_L_CAT);
-    direct_cmd(C_NFC_INITIAL_FIELD_ON);
-    if (!wait_irq(R_IRQ_TIMER_NFC, IRQ_L_CAC | IRQ_L_CAT, 20)) {
-        return ESP_ERR_TIMEOUT;
-    }
-    bool collision = (reg_read(R_IRQ_TIMER_NFC) & IRQ_L_CAC) != 0;
-    irq_clear(R_IRQ_TIMER_NFC, IRQ_L_CAC | IRQ_L_CAT);
-    return collision ? ESP_ERR_INVALID_STATE : ESP_OK;
-}
-
-static void field_off(void)
-{
-    direct_cmd(C_STOP);
-    reg_write(R_OP_CONTROL, 0x00);
-}
-
-// Transceive a buffer with CRC; returns bytes received.
-static size_t transceive(const uint8_t *tx, size_t tx_len,
-                         uint8_t *rx, size_t rx_max)
-{
-    direct_cmd(C_CLEAR_FIFO);
-    fifo_load(tx, tx_len);
-    reg_write(R_NUM_TX_BYTES1, 0x00);
-    reg_write(R_NUM_TX_BYTES2, (uint8_t)tx_len);
-    irq_clear(R_IRQ_MAIN, IRQ_L_TXE | IRQ_L_RXS | IRQ_L_RXE);
-
-    direct_cmd(C_TX_WITH_CRC);
-    if (!wait_irq(R_IRQ_MAIN, IRQ_L_TXE, 10)) {
-        return 0;
-    }
-    irq_clear(R_IRQ_MAIN, IRQ_L_TXE);
-    if (!wait_irq(R_IRQ_MAIN, IRQ_L_RXE, 15)) {
-        return 0;
-    }
-    size_t n = fifo_read(rx, rx_max);
-    irq_clear(R_IRQ_MAIN, IRQ_L_RXE | IRQ_L_RXS);
-    return n;
-}
-
-static void do_read(void)
-{
-    memset(&s_card, 0, sizeof(s_card));
-    s_card.in_progress = true;
-
-    // ISO14443A @ 106 kbps.
-    reg_write(R_MODE_DEF, 0x08);
-    reg_write(R_BIT_RATE, 0x00);
-    reg_write(R_ISO14443A_SETTINGS, 0x01);
-
-    esp_err_t err = field_on();
-    if (err != ESP_OK) {
-        field_off();
-        s_card.in_progress = false;
-        ESP_LOGI(TAG, "field-on failed (%s) - no card / busy air",
-                 esp_err_to_name(err));
+    if (dump_len > 0) {
+        // Size-based NTAG/Ultralight identification.
+        if (dump_len >= 200) {
+            snprintf(out, len, "NTAG215/T2T");
+        } else if (dump_len >= 128) {
+            snprintf(out, len, "NTAG213/T2T");
+        } else {
+            snprintf(out, len, "T2T tag");
+        }
         return;
     }
-
-    // REQA (7-bit frame, dedicated direct command).
-    direct_cmd(C_TX_REQA);
-    bool got = wait_irq(R_IRQ_MAIN, IRQ_L_TXE, 10);
-    if (got) {
-        irq_clear(R_IRQ_MAIN, IRQ_L_TXE);
-        got = wait_irq(R_IRQ_MAIN, IRQ_L_RXE, 15);
+    switch (sak & 0x7F) {
+    case 0x08: snprintf(out, len, "MIFARE Classic"); break;
+    case 0x00: snprintf(out, len, "MIFARE Ultralight"); break;
+    case 0x20: snprintf(out, len, "Desfire/phone"); break;
+    default:   snprintf(out, len, "ISO14443A"); break;
     }
-    uint8_t atqa[4];
-    uint8_t atqa_len = got ? fifo_read(atqa, sizeof(atqa)) : 0;
-    irq_clear(R_IRQ_MAIN, IRQ_L_RXE | IRQ_L_RXS);
+}
 
-    if (atqa_len < 2) {
-        field_off();
-        s_card.in_progress = false;
-        return; // no card in the field
+static void process_card(void)
+{
+    if (s_active_dev->type != RFAL_NFC_LISTEN_TYPE_NFCA) {
+        set_err("unsupported technology");
+        return;
     }
-    s_card.atqa = ((uint16_t)atqa[0] << 8) | atqa[1];
+    const rfalNfcaListenDevice *nfca = &s_active_dev->dev.nfca;
 
-    // Anti-collision, up to two cascade levels (4 / 7 byte UIDs).
-    uint8_t uid[10];
-    uint8_t uid_len = 0;
-    uint8_t sak = 0;
-    uint8_t rx[8];
-    uint8_t sel = 0x93;
+    memset(&s_card, 0, sizeof(s_card));
+    s_card.uid_len = nfca->nfcId1Len;
+    memcpy(s_card.uid, nfca->nfcId1, nfca->nfcId1Len);
+    // SENS_RES/ATQA arrives big-endian over the air; show it MSB first.
+    s_card.atqa = ((uint16_t)nfca->sensRes.anticollisionInfo << 8)
+                | nfca->sensRes.platformInfo;
+    s_card.sak = nfca->selRes.sak;
 
-    // Level 1: SEL + NVB 0x20 -> UID CL1 + BCC.
-    uint8_t req[2] = { sel, 0x20 };
-    size_t n = transceive(req, 2, rx, sizeof(rx));
-    if (n == 5) {
-        if (rx[0] == 0x88) {
-            // Cascade tag: UID is 7 bytes, continue at level 2.
-            memcpy(uid, rx + 1, 3);
-            sel = 0x95;
-            uint8_t req2[2] = { sel, 0x20 };
-            n = transceive(req2, 2, rx, sizeof(rx));
-            if (n != 5) {
-                field_off();
-                s_card.in_progress = false;
-                return;
-            }
-            memcpy(uid + 3, rx, 4);
-            uid_len = 7;
-        } else {
-            memcpy(uid, rx, 4);
-            uid_len = 4;
+    s_have_dump = false;
+    s_card.dump_len = t2t_read_dump();
+    if (s_card.dump_len > 0) {
+        memcpy(s_card.type, "T2T", sizeof("T2T"));
+        type_from_sak(s_card.sak, s_card.dump_len, s_card.type, sizeof(s_card.type));
+        s_have_dump = true;
+        dump_save_to_sd();
+    } else {
+        type_from_sak(s_card.sak, 0, s_card.type, sizeof(s_card.type));
+        s_dump_on_sd = false;
+    }
+
+    s_card.valid = true;
+    char hex[3 * 11] = { 0 };
+    for (int i = 0; i < s_card.uid_len && i < 10; i++) {
+        snprintf(hex + i * 3, 4, "%02X ", s_card.uid[i]);
+    }
+    ESP_LOGI(TAG, "UID (%d): %s ATQA 0x%04X SAK 0x%02X %s dump %u",
+             s_card.uid_len, hex, s_card.atqa, s_card.sak,
+             s_card.type, s_card.dump_len);
+    set_err("");
+}
+
+static bool t2t_write_dump(void)
+{
+    if (!s_have_dump || s_dump_len == 0) {
+        set_err("no dump - read a T2T card first");
+        return false;
+    }
+
+    // The write target must be a readable T2T card; read its CC first to
+    // get the size so we never write past the end.
+    uint8_t blk[16];
+    uint16_t rcv;
+    if (rfalT2TPollerRead(3, blk, sizeof(blk), &rcv) != ERR_NONE || rcv < 16) {
+        set_err("target is not T2T (NTAG)");
+        return false;
+    }
+    uint16_t mem_bytes = (uint16_t)blk[2] * 8;
+    if (mem_bytes < 16 || mem_bytes > 512) {
+        mem_bytes = 144;
+    }
+    uint16_t total_pages = mem_bytes / 4;
+    uint16_t want_pages = 4 + s_dump_len / 4;
+    if (want_pages > total_pages) {
+        set_err("target too small (%u pages)", total_pages);
+        return false;
+    }
+
+    // Write from page 4; pages 0-3 (UID/lock/CC) stay untouched.
+    const uint8_t *p = s_dump;
+    for (uint8_t page = 4; page < want_pages; page++, p += 4) {
+        if (rfalT2TPollerWrite(page, p) != ERR_NONE) {
+            set_err("write failed at page %u", page);
+            return false;
         }
-        // Select: SEL + NVB 0x70 + UID + BCC -> SAK.
-        uint8_t bcc = (uint8_t)(rx[0] ^ rx[1] ^ rx[2] ^ rx[3]);
-        uint8_t sc[7] = { sel, 0x70, rx[0], rx[1], rx[2], rx[3], bcc };
-        n = transceive(sc, 7, rx, sizeof(rx));
-        if (n >= 3) {
-            sak = rx[0];
-        }
+        vTaskDelay(pdMS_TO_TICKS(2));
     }
-
-    field_off();
-
-    if (uid_len > 0) {
-        memcpy(s_card.uid, uid, uid_len);
-        s_card.uid_len = uid_len;
-        s_card.sak = sak;
-        s_card.valid = true;
-        char hex[3 * 11];
-        for (int i = 0; i < uid_len; i++) {
-            snprintf(hex + i * 3, 4, "%02X ", uid[i]);
-        }
-        ESP_LOGI(TAG, "UID (%d): %s ATQA 0x%04X SAK 0x%02X",
-                 uid_len, hex, s_card.atqa, sak);
-    }
-    s_card.in_progress = false;
+    return true;
 }
 
 // ------------------------------------------------------------
-// Worker + init
+// Worker task
 // ------------------------------------------------------------
 
 static void nfc_task(void *arg)
 {
     (void)arg;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        if (s_read_req) {
-            s_read_req = false;
-            do_read();
+        int op = s_op;
+        s_card.in_progress = op != 0;
+        s_card.writing = op == 2;
+
+        if (op == 1) {
+            s_op = 0;
+            if (discover_card(NFC_DISCOVER_TIMEOUT_MS)) {
+                process_card();
+            } else {
+                set_err("no card in field");
+                ESP_LOGI(TAG, "no card found");
+            }
+            rfalNfcDeactivate(false);
+            s_card.in_progress = false;
+        } else if (op == 2) {
+            s_op = 0;
+            // If nothing is loaded, try the SD copy of the last dump.
+            if (!s_have_dump) {
+                dump_load_from_sd();
+            }
+            if (discover_card(NFC_DISCOVER_TIMEOUT_MS)) {
+                s_card.write_ok = t2t_write_dump();
+                if (s_card.write_ok) {
+                    set_err("");
+                    ESP_LOGI(TAG, "dump written to card");
+                }
+            } else {
+                set_err("no card in field");
+            }
+            rfalNfcDeactivate(false);
+            s_card.in_progress = false;
+        } else {
+            // Keep the RFAL state machine alive between operations.
+            rfalNfcWorker();
+            vTaskDelay(pdMS_TO_TICKS(20));
         }
     }
 }
+
+// ------------------------------------------------------------
+// Public API
+// ------------------------------------------------------------
 
 esp_err_t nfc_ctl_read_async(void)
 {
     if (!s_ready) {
         return ESP_ERR_INVALID_STATE;
     }
-    s_read_req = true;
-    xTaskNotifyGive(s_task);
+    if (s_op != 0 || s_card.in_progress) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_op = 1;
     return ESP_OK;
+}
+
+esp_err_t nfc_ctl_write_async(void)
+{
+    if (!s_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_op != 0 || s_card.in_progress) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_op = 2;
+    return ESP_OK;
+}
+
+const char *nfc_ctl_last_error(void)
+{
+    return s_err;
 }
 
 esp_err_t nfc_ctl_init(void)
@@ -340,20 +364,26 @@ esp_err_t nfc_ctl_init(void)
     if (s_ready) {
         return ESP_OK;
     }
-    esp_err_t err = board_spi_add_device(NFC_CS_GPIO, 1, 4000000, &s_spi);
+
+    // Rail first: an unpowered NFC chip pulls the shared SPI bus down
+    // (the SX1262 would stop answering).
+    board_nfc_rail(true);
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    spi_device_handle_t spi;
+    esp_err_t err = board_spi_add_device(NFC_CS_GPIO, 1, 4000000, &spi);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "SPI device add failed: %s", esp_err_to_name(err));
         return err;
     }
+    pltf_spi_set_device(spi);
+    pltf_irq_start();
 
-    direct_cmd(C_SET_DEFAULT);
-    vTaskDelay(pdMS_TO_TICKS(2));
-    uint8_t id = reg_read(R_IC_IDENTITY);
-    if (id == 0x00 || id == 0xFF) {
-        ESP_LOGW(TAG, "no response from ST25R3916 (IC identity 0x%02X)", id);
-        return ESP_ERR_NOT_FOUND;
+    if (rfalNfcInitialize() != ERR_NONE) {
+        ESP_LOGE(TAG, "RFAL init failed");
+        return ESP_FAIL;
     }
-    ESP_LOGI(TAG, "ST25R3916 detected (IC identity 0x%02X)", id);
+    ESP_LOGI(TAG, "RFAL ready (ST25R3916, NFC-A poller)");
 
     if (xTaskCreate(nfc_task, "nfc", 4096, NULL, 5, &s_task) != pdPASS) {
         return ESP_ERR_NO_MEM;

@@ -26,11 +26,18 @@
                                      // bit1: reset, bit2: PWRON-shutdown-PMIC enable
 #define AXP2101_BATFET_CTRL     0x12 // bit3: BATFET enable (clear = disconnect battery)
 #define AXP2101_BAT_PERCENT_DATA 0xA4 // E-gauge battery percentage (8-bit, %)
+// AXP2101 rails (LilyGo T-Watch-Ultra power table). LDO_ONOFF_CTRL0 bit n:
+// 0=ALDO1, 1=ALDO2, 2=ALDO3, 3=ALDO4, 4=BLDO1, 5=BLDO2, 6=DLDO1, 7=DLDO2.
 #define AXP2101_LDO_ONOFF_CTRL0 0x90
+#define AXP2101_ALDO1_VOLTAGE   0x92 // SD card rail, 3.3 V
 #define AXP2101_ALDO2_VOLTAGE   0x93
 #define AXP2101_ALDO3_VOLTAGE   0x94 // SX1262 radio rail (LilyGo power table)
 #define AXP2101_ALDO4_VOLTAGE   0x95 // BHI260AP smart-sensor rail, 1.8 V (LilyGo power table)
+#define AXP2101_BLDO1_VOLTAGE   0x96 // GNSS (u-blox MIA-M10Q) rail, 3.3 V
+#define AXP2101_DLDO1_VOLTAGE   0x98 // NFC (ST25R3916) rail, 3.3 V
 #define AXP2101_LDO4_BIT        3    // ALDO4 enable bit in LDO_ONOFF_CTRL0
+#define AXP2101_BLDO1_BIT       4    // BLDO1 enable bit
+#define AXP2101_DLDO1_BIT       6    // DLDO1 enable bit
 
 // AXP2101 PWR button ("power key"): short/long press IRQs. Bit n latches in
 // INTSTS reg (0x48 + n/8), bit n%8; enable in INTEN reg 0x40 + n/8.
@@ -82,11 +89,20 @@
 
 // ------------------------------------------------------------
 // GNSS (u-blox MIA-M10Q) - wired to the UART0 pins. The console runs
-// over USB-Serial/JTAG, so UART0 is free for NMEA.
+// over USB-Serial/JTAG, so UART0 is free for NMEA. Powered from the
+// AXP2101 BLDO1 rail (off at boot - must be enabled before use).
 // ------------------------------------------------------------
 #define GPS_UART_PORT           UART_NUM_0
 #define GPS_UART_TX_PIN         GPIO_NUM_43 // ESP TX -> GNSS RX
 #define GPS_UART_RX_PIN         GPIO_NUM_44 // GNSS TX -> ESP RX
+
+// ------------------------------------------------------------
+// SD card (microSD socket): SPI3 shared bus, detect via XL9555 P12
+// (active low when a card is inserted), power from AXP2101 ALDO1.
+// ------------------------------------------------------------
+#define SD_CS_GPIO              GPIO_NUM_21
+#define SD_DET_XL9555_BIT       4    // P12 = Port 1 bit 4
+#define SD_SPI_CLOCK_HZ         20000000
 
 // ------------------------------------------------------------
 // Display (CO5300 AMOLED, 410x502 QSPI)

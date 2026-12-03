@@ -50,6 +50,10 @@ static const char *s_generic_ssids[] = {
 static TaskHandle_t s_task;
 static volatile bool s_run;      // worker runs while set
 static volatile int  s_mode;     // 0 = idle, 1 = deauth, 2 = ssid beacon, 3 = generic beacon
+// Acknowledgement flag: the worker clears it only after it has left the TX
+// loop, let the last raw frame drain, and turned promiscuous mode off.
+// Stop calls wait on it (bounded) so the radio is quiescent when they return.
+static volatile bool s_worker_active;
 static uint32_t s_frames_sent;
 
 static uint8_t s_deauth_bssid[6];
@@ -136,12 +140,21 @@ static void wifi_tools_task(void *arg)
     for (;;) {
         if (!s_run) {
             if (promisc) {
+                // Give the last raw frame time to drain before tearing the
+                // sniffer mode down. Disabling promiscuous mode while a
+                // beacon/deauth is still in flight wedges the driver
+                // (watch freezes with no panic output and only recovers on
+                // a power cycle).
+                vTaskDelay(pdMS_TO_TICKS(BEACON_CYCLE_MS));
                 esp_wifi_set_promiscuous(false);
                 promisc = false;
             }
+            s_worker_active = false;
             vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
+
+        s_worker_active = true;
 
         if (!promisc) {
             esp_wifi_set_promiscuous(true);
@@ -171,6 +184,10 @@ static void wifi_tools_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(BEACON_CYCLE_MS));
         } else if (s_mode == 3) {
             // Generic: predefined SSIDs, fresh random MAC each cycle.
+            // Park the radio on the announced channel so phones scanning
+            // ch1 actually hear the beacons (the DS IE alone is not
+            // enough - the transmitter must be on that channel too).
+            esp_wifi_set_channel(s_beacon_channel, WIFI_SECOND_CHAN_NONE);
             for (size_t i = 0; i < GENERIC_SSID_COUNT && s_run; i++) {
                 uint8_t src[6];
                 esp_fill_random(src, sizeof(src));
@@ -201,8 +218,13 @@ static esp_err_t tools_start(int mode, const uint8_t bssid[6], uint8_t channel)
     if (!network_wifi_is_active()) {
         return ESP_ERR_INVALID_STATE;
     }
+    // A scan in progress holds driver locks that esp_wifi_set_promiscuous /
+    // esp_wifi_set_channel / esp_wifi_80211_tx also need; starting raw TX
+    // while a scan was running deadlocked the driver (watch frozen until
+    // power cycle). Cancel any scan first.
+    esp_wifi_scan_stop();
     if (s_task == NULL) {
-        if (xTaskCreate(wifi_tools_task, "wifitools", 4096, NULL, 5, &s_task) != pdPASS) {
+        if (xTaskCreate(wifi_tools_task, "wifitools", 6144, NULL, 3, &s_task) != pdPASS) {
             return ESP_ERR_NO_MEM;
         }
     }
@@ -257,7 +279,19 @@ static void tools_stop(int mode)
     if (s_mode == mode) {
         s_mode = 0;
         s_run = false;
-        ESP_LOGI(TAG, "stopped (total frames: %lu)", (unsigned long)s_frames_sent);
+        // Wait (bounded) until the worker has left the TX loop, drained the
+        // last raw frame and turned promiscuous mode off. Returning earlier
+        // let the next Wi-Fi call (scan, connect, Wi-Fi off, driver
+        // de-init) race the still-quiescing worker and deadlock the driver -
+        // the same lock contention the scan guard in tools_start works
+        // around, observed as a total watch freeze until power cycle.
+        int waited_ms = 0;
+        while (s_worker_active && waited_ms < 1000) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            waited_ms += 20;
+        }
+        ESP_LOGI(TAG, "stopped (total frames: %lu)",
+                 (unsigned long)s_frames_sent);
     }
 }
 
@@ -266,6 +300,18 @@ void wifi_tools_beacon_stop(void)
 {
     // Stop both beacon flavours - the generic set runs as mode 3 and
     // was previously unstoppable (its Stop button silently did nothing).
+    tools_stop(2);
+    tools_stop(3);
+}
+
+// Stop every raw-transmission tool and wait for the worker to quiesce.
+// Called before Wi-Fi teardown (stop/de-init) so esp_wifi_stop() can never
+// race an in-flight raw frame or an enabled sniffer mode.
+void wifi_tools_stop_all(void)
+{
+    // Each tools_stop() waits for the worker to quiesce if that mode was
+    // the active one, so try all three.
+    tools_stop(1);
     tools_stop(2);
     tools_stop(3);
 }
