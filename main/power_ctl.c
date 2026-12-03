@@ -11,16 +11,24 @@
 #include "esp_lvgl_port.h"
 #include "esp_sleep.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "lvgl.h"
 #include <time.h>
 
 static const char *TAG = "PWR";
 
 #define BOARD_BRIGHTNESS 50
 
+// Auto-sleep: light-sleep after this much time without any touch or
+// button activity (both UIs).
+#define AUTOSLEEP_AFTER_MS (15 * 1000)
+
 static esp_lcd_panel_handle_t s_panel;
 static bool s_sleeping;
 static uint8_t s_brightness_pct = BOARD_BRIGHTNESS;
+static lv_display_t *s_disp;
+static SemaphoreHandle_t s_sleep_mtx;
 
 esp_err_t power_ctl_init(esp_lcd_panel_handle_t panel)
 {
@@ -33,6 +41,50 @@ esp_err_t power_ctl_init(esp_lcd_panel_handle_t panel)
 bool power_is_sleeping(void)
 {
     return s_sleeping;
+}
+
+// ------------------------------------------------------------
+// Auto-sleep monitor (shared by locked + unlocked UIs)
+// ------------------------------------------------------------
+
+void power_ctl_note_activity(void)
+{
+    if (s_disp != NULL) {
+        lv_display_trigger_activity(s_disp);
+    }
+}
+
+static void autosleep_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (s_sleeping || s_disp == NULL) {
+            continue;
+        }
+        if (lv_display_get_inactive_time(s_disp) >= AUTOSLEEP_AFTER_MS) {
+            power_screen_sleep();
+        }
+    }
+}
+
+esp_err_t power_ctl_autosleep_start(lv_display_t *disp)
+{
+    if (disp == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_disp = disp;
+    if (s_sleep_mtx == NULL) {
+        s_sleep_mtx = xSemaphoreCreateMutex();
+        if (s_sleep_mtx == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    if (xTaskCreate(autosleep_task, "autoslp", 3072, NULL, 3, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "Auto-sleep after %d s of inactivity", AUTOSLEEP_AFTER_MS / 1000);
+    return ESP_OK;
 }
 
 void power_set_brightness(uint8_t percent)
@@ -64,8 +116,19 @@ esp_err_t power_screen_sleep(void)
         return ESP_ERR_INVALID_STATE;
     }
 
+    // Serialise entry: the auto-sleep monitor, the Sleep button and the
+    // settings page can all try to sleep concurrently. The flag alone has
+    // a check-then-set race; the mutex closes it.
+    if (s_sleep_mtx != NULL &&
+        xSemaphoreTake(s_sleep_mtx, pdMS_TO_TICKS(500)) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
     // Light sleep requires the RF stacks down.
     if (s_sleeping) {
+        if (s_sleep_mtx != NULL) {
+            xSemaphoreGive(s_sleep_mtx);
+        }
         return ESP_OK;
     }
     network_wifi_stop();
@@ -108,6 +171,9 @@ esp_err_t power_screen_sleep(void)
             ESP_LOGE(TAG, "ext1 wakeup config failed: %s", esp_err_to_name(err));
             esp_lcd_panel_co5300_set_brightness(s_panel, BOARD_BRIGHTNESS);
             lvgl_port_unlock();
+            if (s_sleep_mtx != NULL) {
+                xSemaphoreGive(s_sleep_mtx);
+            }
             return err;
         }
 
@@ -152,6 +218,16 @@ esp_err_t power_screen_sleep(void)
     ESP_LOGI(TAG, "Woke from light sleep (cause %d)", (int)cause);
     ui_log_append("Power: awake");
     lvgl_port_unlock();
+
+    // The inactivity clock kept running through the sleep (it was already
+    // past the threshold when we went under). Restart it here, or the
+    // auto-sleep monitor puts the watch straight back to sleep before the
+    // user can touch anything.
+    power_ctl_note_activity();
+
+    if (s_sleep_mtx != NULL) {
+        xSemaphoreGive(s_sleep_mtx);
+    }
     return err;
 }
 

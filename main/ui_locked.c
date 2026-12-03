@@ -7,7 +7,6 @@
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
 #include "lock_ctl.h"
-#include "network_ctl.h"
 #include "power_ctl.h"
 #include "step_ctl.h"
 #include "time_ctl.h"
@@ -42,10 +41,7 @@ static lv_obj_t *s_batt_label;
 static lv_obj_t *s_steps_label;
 
 // Settings widgets
-static lv_obj_t *s_wifi_sw;
-static lv_obj_t *s_wifi_status;
 static lv_obj_t *s_tz_label;
-static lv_obj_t *s_time_status;
 
 // Hidden PIN UI
 static lv_obj_t *s_pin_overlay;
@@ -57,9 +53,6 @@ static bool s_pin_open;
 
 // Service state
 static lv_timer_t *s_tick;
-static net_state_t s_net;
-static bool s_net_valid;
-static bool s_net_inited;
 static bool s_started;
 static lv_timer_t *s_oneshot;
 
@@ -114,26 +107,12 @@ static void refresh_time(void)
     lv_label_set_text(s_date_label, buf);
 }
 
-static void refresh_wifi_status(void)
+static void tick_cb(lv_timer_t *t)
 {
-    if (!s_wifi_status) {
-        return;
-    }
-    const char *s;
-    if (!s_net_valid || !s_net.wifi_active) {
-        s = "off";
-    } else if (s_net.wifi_connected) {
-        s = "connected";
-    } else if (s_net.wifi_connecting) {
-        s = "connecting...";
-    } else if (s_net.wifi_scanning) {
-        s = "scanning...";
-    } else if (s_net.wifi_connect_failed) {
-        s = "failed - tap to retry";
-    } else {
-        s = "on";
-    }
-    lv_label_set_text(s_wifi_status, s);
+    (void)t;
+    refresh_time();
+    refresh_battery();
+    refresh_steps();
 }
 
 static void refresh_tz(void)
@@ -144,41 +123,9 @@ static void refresh_tz(void)
     lv_label_set_text(s_tz_label, time_ctl_tz_label(time_ctl_get_timezone()));
 }
 
-static void refresh_time_status(void)
-{
-    if (!s_time_status) {
-        return;
-    }
-    lv_label_set_text(s_time_status, time_ctl_is_synced() ? "NTP synced"
-                                                          : "not synced");
-}
-
-static void tick_cb(lv_timer_t *t)
-{
-    (void)t;
-    refresh_time();
-    refresh_battery();
-    refresh_steps();
-    refresh_wifi_status();
-    refresh_time_status();
-}
-
 // ------------------------------------------------------------------
 // Settings callbacks
 // ------------------------------------------------------------------
-
-static void net_evt_cb(const net_state_t *st, void *ctx)
-{
-    (void)ctx;
-    s_net = *st;
-    s_net_valid = true;
-}
-
-static void wifi_sw_cb(lv_event_t *e)
-{
-    (void)e;
-    network_wifi_toggle();
-}
 
 static void tz_prev_cb(lv_event_t *e)
 {
@@ -196,13 +143,6 @@ static void tz_next_cb(lv_event_t *e)
     time_ctl_set_timezone((time_ctl_get_timezone() + 1) % n);
     refresh_tz();
     refresh_time();
-}
-
-static void time_sync_cb(lv_event_t *e)
-{
-    (void)e;
-    time_ctl_resync();
-    refresh_time_status();
 }
 
 static void pwr_sleep_cb(lv_event_t *e)
@@ -416,22 +356,8 @@ static void build_settings_tile(void)
     lv_obj_set_style_pad_row(s_tile_set, 10, 0);
     lv_obj_set_style_pad_all(s_tile_set, 8, 0);
 
-    // --- Wi-Fi row -------------------------------------------------
-    lv_obj_t *wifi_row = settings_row(s_tile_set);
-    lv_obj_set_flex_flow(wifi_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(wifi_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_t *wl = lv_label_create(wifi_row);
-    lv_obj_set_style_text_font(wl, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(wl, lv_color_white(), 0);
-    lv_label_set_text(wl, LV_SYMBOL_WIFI " Wi-Fi");
-    lv_obj_set_flex_grow(wl, 1);
-    s_wifi_sw = lv_switch_create(wifi_row);
-    lv_obj_set_size(s_wifi_sw, 52, 28);
-    lv_obj_add_event_cb(s_wifi_sw, wifi_sw_cb, LV_EVENT_VALUE_CHANGED, NULL);
-    s_wifi_status = lv_label_create(wifi_row);
-    lv_obj_set_style_text_font(s_wifi_status, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(s_wifi_status, lv_color_make(150, 150, 150), 0);
-    lv_label_set_text(s_wifi_status, "off");
+    // Locked mode is a zero-communication watch: no Wi-Fi row, no NTP
+    // sync (both need the radio). Only local settings live here.
 
     // --- Time row ---------------------------------------------------
     lv_obj_t *time_row = settings_row(s_tile_set);
@@ -469,24 +395,6 @@ static void build_settings_tile(void)
     lv_obj_set_style_text_font(plbl, &lv_font_montserrat_16, 0);
     lv_label_set_text(plbl, "+");
     lv_obj_center(plbl);
-
-    lv_obj_t *sync_line = lv_obj_create(time_row);
-    lv_obj_remove_style_all(sync_line);
-    lv_obj_set_size(sync_line, LV_PCT(100), 40);
-    lv_obj_set_flex_flow(sync_line, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(sync_line, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_t *sync_btn = lv_button_create(sync_line);
-    lv_obj_set_size(sync_btn, 110, 40);
-    lv_obj_set_style_bg_color(sync_btn, lv_color_make(25, 45, 60), 0);
-    lv_obj_add_event_cb(sync_btn, time_sync_cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *slbl = lv_label_create(sync_btn);
-    lv_obj_set_style_text_font(slbl, &lv_font_montserrat_14, 0);
-    lv_label_set_text(slbl, "Sync time");
-    lv_obj_center(slbl);
-    s_time_status = lv_label_create(sync_line);
-    lv_obj_set_style_text_font(s_time_status, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(s_time_status, lv_color_make(150, 150, 150), 0);
-    lv_label_set_text(s_time_status, "not synced");
 
     // --- Power row: only Sleep and Shutdown in locked mode ----------
     lv_obj_t *pwr_row = settings_row(s_tile_set);
@@ -611,13 +519,9 @@ void ui_locked_init(void)
 
     build_settings_tile();
 
-    // Networking (guarded: the unlocked UI inits it on its own boot path).
-    if (!s_net_inited) {
-        s_net_inited = true;
-        if (network_init(net_evt_cb, NULL) != ESP_OK) {
-            ESP_LOGW(TAG, "network init failed - Wi-Fi row inactive");
-        }
-    }
+    // No networking in locked mode at all: the watch presents as a basic
+    // timepiece with zero communication. The network stack (Wi-Fi + BLE)
+    // is only ever initialised by the unlocked UI's boot path.
 
     // Real step tracking (background task boots the BHI260AP).
     if (step_ctl_init() != ESP_OK) {

@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include "esp_err.h"
 #include "esp_lcd_types.h"
+#include "lvgl.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,6 +30,16 @@ esp_err_t power_screen_sleep(void);
 
 // True while the screen is off / device asleep.
 bool power_is_sleeping(void);
+
+// Start the auto-sleep monitor: a background task that light-sleeps the
+// watch after 15 s without touch/button activity. Shared by the locked
+// and unlocked UIs. Call once after the LVGL display exists.
+esp_err_t power_ctl_autosleep_start(lv_display_t *disp);
+
+// Feed user activity to the auto-sleep monitor. Physical buttons are not
+// LVGL input devices, so their presses never reset the inactivity timer
+// on their own - button handlers must call this.
+void power_ctl_note_activity(void);
 
 // PMU shutdown. keep_battery=true: normal shutdown, RTC domain stays
 // powered. keep_battery=false: also opens BATFET (battery disconnected).

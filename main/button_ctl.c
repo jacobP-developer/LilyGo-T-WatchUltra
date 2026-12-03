@@ -1,5 +1,6 @@
 #include "button_ctl.h"
 #include "board_config.h"
+#include "power_ctl.h"
 #include "ui_unlocked.h"
 
 #include "driver/gpio.h"
@@ -44,6 +45,10 @@ static void button_task(void *arg)
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         int64_t now = esp_timer_get_time();
+
+        // A BOOT press is real user activity for the auto-sleep monitor
+        // (button presses never reach the LVGL indev).
+        power_ctl_note_activity();
 
         // First chance for the lock-mode combo detector to consume the
         // press (UP UP DOWN DOWN UP). While the combo is mid-sequence the

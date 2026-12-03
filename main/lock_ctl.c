@@ -10,6 +10,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "power_ctl.h"
 
 static const char *TAG = "LOCK";
 
@@ -135,6 +136,7 @@ static void pwr_btn_task(void *arg)
             if (st & AXP2101_IRQ_PEK_SHORT) {
                 board_axp_write_reg(AXP2101_INTSTS2, AXP2101_IRQ_PEK_SHORT); // 1 = clear
                 ESP_LOGI(TAG, "UP press (PWR short)");
+                power_ctl_note_activity(); // UP button is not an LVGL indev
                 lock_ctl_feed_up();
             }
             // Clear any other latched bits so they don't retrigger.

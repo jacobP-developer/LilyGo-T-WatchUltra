@@ -212,6 +212,7 @@ void app_main(void)
     // 8. Side buttons: DOWN = BOOT (GPIO0), UP = AXP2101 PWR short press.
     //    The lock-mode combo detector (UP UP DOWN DOWN UP -> PIN UI) gets
     //    every press before the double-press "return home" logic.
+    ESP_ERROR_CHECK(power_ctl_autosleep_start(disp));
     ESP_ERROR_CHECK(button_ctl_init());
     ESP_ERROR_CHECK(lock_ctl_init());
 
