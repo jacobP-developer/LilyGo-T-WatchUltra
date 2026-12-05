@@ -11,13 +11,13 @@ idf_component_register(
         esp_wifi
         esp_event
         esp_netif
-        esp_http_client
         esp_http_server
         mbedtls
         nvs_flash
         efuse
         bt
         esp_hw_support
+        heap
         lwip
         meshcore
         bhy2

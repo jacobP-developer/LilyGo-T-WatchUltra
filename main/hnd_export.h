@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -9,23 +10,39 @@ extern "C" {
 #endif
 
 // ------------------------------------------------------------
-// Handshake export over Telegram: sends the captured 4-way
-// handshake pcap to a Telegram chat through the bot API
-// (sendDocument), using the watch's existing STA connection on
-// the saved Wi-Fi network. No SoftAP or HTTP server involved.
+// Handshake relay: completed 4-way handshake captures are stored
+// in a small PSRAM ring and served by the Admin web console under
+// "Handshakes" (list + pcap download). Captures are relayed
+// automatically as soon as they complete; the Handshake page's
+// "Send to Admin" button relays the current capture on demand.
+// No Telegram, no internet access, no TLS involved.
 // ------------------------------------------------------------
 
-// True while a Telegram send is running.
-bool hnd_export_active(void);
+// One stored handshake, as served to the Admin console. The string
+// and pcap pointers stay valid until the next completed capture
+// pushes this entry out of the ring (oldest is dropped first).
+typedef struct {
+    const char    *ssid;    // AP the capture ran against
+    const char    *client;  // formatted MAC of the client
+    const char    *pair;    // "M1+M2" or "M2+M3"
+    int64_t        ts;      // capture time (epoch seconds, 0 if RTC unset)
+    const uint8_t *pcap;    // full pcap file (radiotap, LINKTYPE 127)
+    size_t         len;
+} hnd_store_rec_t;
 
-// Start the send (async - association wait, DHCP wait and the TLS
-// upload run on a short-lived task; progress lands in the Logs
-// console). Requires a completed handshake capture.
-esp_err_t hnd_export_start(void);
+// Register the automatic relay of completed captures. Safe to call
+// before or after Wi-Fi is up.
+void hnd_export_init(void);
 
-// Cancel an in-flight send and wait (bounded) for it to finish.
-// Synchronous and idempotent.
-esp_err_t hnd_export_stop(void);
+// Relay the current completed capture into the store on demand
+// ("Send to Admin" on the watch). Progress lands in the Logs console.
+esp_err_t hnd_export_send(void);
+
+// Number of handshakes currently stored.
+int hnd_store_count(void);
+
+// Fetch entry `idx` (0 = newest). Returns false when out of range.
+bool hnd_store_get(int idx, hnd_store_rec_t *rec);
 
 #ifdef __cplusplus
 }

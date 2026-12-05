@@ -3,6 +3,7 @@
 #include "board_init.h"
 #include "ble_spam.h"
 #include "esp_timer.h"
+#include "hnd_export.h"
 #include "lock_ctl.h"
 #include "lora_ctl.h"
 #include "network_ctl.h"
@@ -15,21 +16,22 @@
 #include "esp_http_server.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "lwip/sockets.h"
+#include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 
 #define ADM_TAG "ADMIN"
 
 #define AP_SSID       "M4NT1S"
+#define AP_PASS       "M4NT1S-admin"
 #define AP_IP         "192.168.4.1"
-#define PASS_PREFIX   "M4NT1S-"
 #define DNS_PORT      53
 // Console root page scratch size (the rendered page is ~1.9 KB).
 #define ROOT_PAGE_BUF_SIZE 2560
@@ -47,7 +49,7 @@ typedef enum {
 static QueueHandle_t s_cmd_queue;
 static volatile bool s_active;      // AP + servers up
 static volatile bool s_worker_busy; // start/stop in progress
-static char s_password[sizeof(PASS_PREFIX) + 3 + 1];
+static const char s_password[] = AP_PASS; // hidden WPA2 network, fixed creds
 static httpd_handle_t s_httpd;
 static char *s_page_buf;   // PSRAM scratch for the console root page
 static volatile bool s_dns_running;
@@ -70,7 +72,6 @@ int admin_ctl_station_count(void)
     return (int)list.num;
 }
 
-// ------------------------------------------------------------
 // Captive-portal DNS: answer EVERY query with 192.168.4.1.
 // Single-question queries only (all OS captive probes are).
 //
@@ -271,6 +272,7 @@ static void status_json(char *out, size_t len)
 
 static esp_err_t h_status(httpd_req_t *req)
 {
+
     char json[384];
     status_json(json, sizeof(json));
     return send_json(req, json);
@@ -306,6 +308,7 @@ static void run_screen_on(void) { power_set_brightness(60); }
 
 static esp_err_t h_rotate_mac(httpd_req_t *req)
 {
+
     drain_body(req);
     char body[1024];
     snprintf(body, sizeof(body), HTML_HEAD "<h1>Admin</h1><p>%s</p>"
@@ -328,12 +331,14 @@ static esp_err_t h_rotate_mac(httpd_req_t *req)
 
 static esp_err_t h_shutdown(httpd_req_t *req)
 {
+
     return ack_then_run(req, "Soft shutdown initiated. Hold BOOT ~1 s to wake.",
                         run_soft_shutdown, 400);
 }
 
 static esp_err_t h_cold_shutdown(httpd_req_t *req)
 {
+
     if (!query_has_confirm(req)) {
         return confirm_page(req, "COLD SHUTDOWN",
                             "The battery will be DISCONNECTED (BATFET open). "
@@ -348,6 +353,7 @@ static esp_err_t h_cold_shutdown(httpd_req_t *req)
 
 static esp_err_t h_panic_wipe(httpd_req_t *req)
 {
+
     if (!query_has_confirm(req)) {
         return confirm_page(req, "PANIC WIPE",
                             "The ENTIRE NVS partition will be erased "
@@ -362,6 +368,7 @@ static esp_err_t h_panic_wipe(httpd_req_t *req)
 
 static esp_err_t h_usb_disable(httpd_req_t *req)
 {
+
     if (!query_has_confirm(req)) {
         return confirm_page(req, "DISABLE USB",
                             "The USB data pins will be detached - the watch "
@@ -378,6 +385,7 @@ static esp_err_t h_usb_disable(httpd_req_t *req)
 
 static esp_err_t h_usb_enable(httpd_req_t *req)
 {
+
     return ack_then_run(req, "USB data pins restored.",
                         run_usb_enable, 300);
 }
@@ -388,6 +396,7 @@ static esp_err_t h_usb_enable(httpd_req_t *req)
 // erase) brings it back.
 static esp_err_t h_usb_toggle(httpd_req_t *req)
 {
+
     return ack_then_run(req,
                         usb_ctl_is_disabled()
                             ? "USB data pins restored."
@@ -398,6 +407,7 @@ static esp_err_t h_usb_toggle(httpd_req_t *req)
 
 static esp_err_t h_wifi_off(httpd_req_t *req)
 {
+
     return ack_then_run(req,
                         "Wi-Fi stopped. NOTE: the Admin AP was on the same "
                         "radio and is now down - reconnect by toggling the "
@@ -407,16 +417,19 @@ static esp_err_t h_wifi_off(httpd_req_t *req)
 
 static esp_err_t h_ble_off(httpd_req_t *req)
 {
+
     return ack_then_run(req, "BLE stopped.", run_ble_off, 300);
 }
 
 static esp_err_t h_blespam(httpd_req_t *req)
 {
+
     return ack_then_run(req, "BLE spam stopped.", run_blespam_stop, 300);
 }
 
 static esp_err_t h_lock(httpd_req_t *req)
 {
+
     if (!query_has_confirm(req)) {
         return confirm_page(req, "LOCK DEVICE",
                             "The watch reboots into the LOCKED watch UI "
@@ -430,13 +443,133 @@ static esp_err_t h_lock(httpd_req_t *req)
 
 static esp_err_t h_screen_off(httpd_req_t *req)
 {
+
     return ack_then_run(req, "Screen off (wake: tap the watch or press a "
                              "button to restore).", run_screen_off, 200);
 }
 
 static esp_err_t h_screen_on(httpd_req_t *req)
 {
+
     return ack_then_run(req, "Screen on.", run_screen_on, 200);
+}
+
+// ------------------------------------------------------------
+// Logs relay (GET only - pure reads, no side effects).
+// ------------------------------------------------------------
+
+// The watch's Logs console (the page below home) rendered as a web
+// page. Streamed line by line: the console buffer is up to 8 KB and
+// must not be copied onto the server stack or into one big response
+// buffer.
+static esp_err_t h_logs(httpd_req_t *req)
+{
+
+    httpd_resp_set_type(req, "text/html");
+    static const char head[] = HTML_HEAD
+        "<h1>Watch Logs</h1>"
+        "<pre style='white-space:pre-wrap;color:#9f9;font-size:0.85em'>";
+    httpd_resp_send_chunk(req, head, sizeof(head) - 1);
+
+    const char *log = ui_log_get();
+    if (log[0] == '\0') {
+        httpd_resp_send_chunk(req, "(log empty)", 11);
+    }
+    char line[200];
+    const char *p = log;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p) : strlen(p);
+        if (n > sizeof(line) - 8) {
+            n = sizeof(line) - 8; // console lines are <= 159 chars anyway
+        }
+        int o = 0;
+        for (size_t i = 0; i < n; i++) {
+            char c = p[i];
+            if (c == '<') {
+                o += snprintf(line + o, sizeof(line) - o, "&lt;");
+            } else if (c == '>') {
+                o += snprintf(line + o, sizeof(line) - o, "&gt;");
+            } else if (c == '&') {
+                o += snprintf(line + o, sizeof(line) - o, "&amp;");
+            } else {
+                line[o++] = c;
+            }
+        }
+        line[o] = '\0';
+        httpd_resp_send_chunk(req, line, (size_t)o);
+        httpd_resp_send_chunk(req, "\n", 1);
+        p += nl ? (size_t)(nl - p) + 1 : n;
+    }
+    static const char tail[] = "</pre>"
+        "<form method='GET' action='/'><button>&lt; Back</button></form>"
+        "</body></html>";
+    httpd_resp_send_chunk(req, tail, sizeof(tail) - 1);
+    httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
+// Captured 4-way handshakes - the store hnd_export feeds on every
+// completed capture, separate from the Watch Logs text.
+static esp_err_t h_handshakes(httpd_req_t *req)
+{
+
+    char body[2048];
+    size_t off = (size_t)snprintf(body, sizeof(body), HTML_HEAD
+                                  "<h1>Handshakes</h1>");
+    int n = hnd_store_count();
+    if (n == 0) {
+        off += (size_t)snprintf(body + off, sizeof(body) - off,
+            "<p>No handshakes stored yet. Every completed capture on the "
+            "watch lands here automatically.</p>");
+    }
+    for (int i = 0; i < n && off < sizeof(body) - 256; i++) {
+        hnd_store_rec_t rec;
+        if (!hnd_store_get(i, &rec)) {
+            break;
+        }
+        char tstr[24] = "clock not set";
+        if (rec.ts > 0) {
+            struct tm tm;
+            localtime_r(&rec.ts, &tm);
+            strftime(tstr, sizeof(tstr), "%d %b %H:%M:%S", &tm);
+        }
+        off += (size_t)snprintf(body + off, sizeof(body) - off,
+            "<p style='margin:12px 0'>#%d <b>%.20s</b><br>"
+            "client %s - %s - %u B - %s"
+            "<form method='GET' action='/api/hnd/pcap'>"
+            "<input type='hidden' name='i' value='%d'>"
+            "<button>Download pcap</button></form></p>",
+            i + 1, rec.ssid[0] ? rec.ssid : "(hidden)", rec.client,
+            rec.pair, (unsigned)rec.len, tstr, i);
+    }
+    off += (size_t)snprintf(body + off, sizeof(body) - off,
+        "<form method='GET' action='/'><button>&lt; Back</button></form>"
+        "</body></html>");
+    return send_html(req, body);
+}
+
+static esp_err_t h_hnd_pcap(httpd_req_t *req)
+{
+
+    char query[16] = { 0 };
+    char val[8] = { 0 };
+    int idx = 0;
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "i", val, sizeof(val)) == ESP_OK) {
+        idx = atoi(val);
+    }
+    hnd_store_rec_t rec;
+    if (!hnd_store_get(idx, &rec) || rec.len == 0 || rec.pcap == NULL) {
+        httpd_resp_set_status(req, "404 Not Found");
+        return httpd_resp_send(req, "no such handshake",
+                               HTTPD_RESP_USE_STRLEN);
+    }
+    httpd_resp_set_type(req, "application/octet-stream");
+    char disp[48];
+    snprintf(disp, sizeof(disp), "attachment; filename=handshake-%d.pcap", idx);
+    httpd_resp_set_hdr(req, "Content-Disposition", disp);
+    return httpd_resp_send(req, (const char *)rec.pcap, (ssize_t)rec.len);
 }
 
 // Captive portal: any unmatched GET (OS connectivity probes, random
@@ -452,6 +585,7 @@ static esp_err_t h_redirect(httpd_req_t *req)
 // Console root page.
 static esp_err_t h_root(httpd_req_t *req)
 {
+
     char batt_line[96];
     board_battery_info_t batt = { 0 };
     board_battery_get(&batt);
@@ -489,6 +623,11 @@ static esp_err_t h_root(httpd_req_t *req)
         "<button class='%s'>%s</button></form>"
         "<form method='POST' action='/api/security/panic-wipe'>"
         "<button class='warn'>PANIC WIPE (erase NVS)</button></form>"
+        "<h2>Logs</h2>"
+        "<form method='GET' action='/logs'>"
+        "<button>Watch Logs</button></form>"
+        "<form method='GET' action='/handshakes'>"
+        "<button>Handshakes</button></form>"
         "<h2>Radios</h2>"
         "<form method='POST' action='/api/radios/wifi-off'>"
         "<button>Wi-Fi off (stops Admin AP)</button></form>"
@@ -530,6 +669,9 @@ static const httpd_uri_t s_uris[] = {
     { "/api/device/lock",         HTTP_POST, h_lock,        NULL },
     { "/api/display/screen-off",  HTTP_POST, h_screen_off,  NULL },
     { "/api/display/screen-on",   HTTP_POST, h_screen_on,   NULL },
+    { "/logs",         HTTP_GET,  h_logs,          NULL },
+    { "/handshakes",   HTTP_GET,  h_handshakes,    NULL },
+    { "/api/hnd/pcap", HTTP_GET,  h_hnd_pcap,      NULL },
     // Registered LAST so the exact endpoints above win.
     { "/*",     HTTP_GET,  h_redirect,      NULL },
 };
@@ -537,17 +679,6 @@ static const httpd_uri_t s_uris[] = {
 // ------------------------------------------------------------
 // Start / stop (worker context)
 // ------------------------------------------------------------
-
-static void generate_password(void)
-{
-    uint8_t rnd[3];
-    esp_fill_random(rnd, sizeof(rnd));
-    memcpy(s_password, PASS_PREFIX, sizeof(PASS_PREFIX) - 1);
-    for (int i = 0; i < 3; i++) {
-        s_password[sizeof(PASS_PREFIX) - 1 + i] = 'A' + (rnd[i] % 26);
-    }
-    s_password[sizeof(s_password) - 1] = '\0';
-}
 
 // Captive DNS + HTTP server. The AP must already be up.
 static void servers_start(void)
@@ -572,7 +703,7 @@ static void servers_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 5120;
     cfg.max_open_sockets = 5;
-    cfg.max_uri_handlers = 16;
+    cfg.max_uri_handlers = 20;
     cfg.lru_purge_enable = true;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     s_page_buf = heap_caps_malloc(ROOT_PAGE_BUF_SIZE, MALLOC_CAP_SPIRAM);
@@ -584,7 +715,7 @@ static void servers_start(void)
             }
         }
         s_active = true;
-        ui_log_append("Admin: AP up - %s / %s", AP_SSID, s_password);
+        ui_log_append("Admin: hidden AP up - %s / %s", AP_SSID, s_password);
     } else {
         ESP_LOGE(ADM_TAG, "httpd_start failed: %s", esp_err_to_name(err));
         ui_log_append("Admin: HTTP start failed");
@@ -620,7 +751,6 @@ static void ap_start(void)
     if (s_active) {
         return;
     }
-    generate_password();
 
     // The auto-sleep monitor light-sleeps the whole chip and drops all
     // radios - keep the console session alive while the AP is up, and

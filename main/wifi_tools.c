@@ -133,6 +133,7 @@ static volatile bool s_hnd_captured;
 static char    s_hnd_client_str[18];
 static char    s_hnd_pair[8];
 static char    s_hnd_ssid[33];
+static wifi_tools_hnd_capture_cb_t s_hnd_capture_cb;
 // The captured pair, ready for pcap export (frames as received).
 // PSRAM: ~9 KB of capture state that would otherwise squeeze the
 // internal heap the LCD's DMA bounce allocation depends on.
@@ -296,6 +297,9 @@ static void hnd_process(const hnd_rx_t *ev)
     // Ends both the deauth bursts and the capture: the worker sees
     // s_run clear and shuts the radio back down.
     s_run = false;
+    if (s_hnd_capture_cb) {
+        s_hnd_capture_cb(s_hnd_ssid, s_hnd_client_str, pair);
+    }
     ui_log_append("Handshake: %s captured from client %s (%s)",
                   s_hnd_ssid, s_hnd_client_str, pair);
 }
@@ -564,6 +568,21 @@ int  wifi_tools_hnd_clients(void) { return s_hnd_nclients; }
 void wifi_tools_hnd_client(char out[18])
 {
     snprintf(out, 18, "%s", s_hnd_captured ? s_hnd_client_str : "");
+}
+
+void wifi_tools_hnd_ssid(char out[33])
+{
+    snprintf(out, 33, "%s", s_hnd_captured ? s_hnd_ssid : "");
+}
+
+const char *wifi_tools_hnd_pair(void)
+{
+    return s_hnd_captured ? s_hnd_pair : "";
+}
+
+void wifi_tools_hnd_set_capture_cb(wifi_tools_hnd_capture_cb_t cb)
+{
+    s_hnd_capture_cb = cb;
 }
 
 // Classic pcap file holding the two captured EAPOL frames (radiotap

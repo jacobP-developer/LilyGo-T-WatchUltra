@@ -1898,22 +1898,16 @@ static void hnd_update_status(void)
                           wifi_tools_hnd_active() ? "Stop" : "Stopped");
     }
     if (s_hnd_export_lbl) {
-        lv_label_set_text(s_hnd_export_lbl,
-                          hnd_export_active() ? "Stop send"
-                                              : "Send to Telegram");
+        lv_label_set_text(s_hnd_export_lbl, "Send to Admin");
     }
     if (s_hnd_status == NULL) {
-        return;
-    }
-    if (hnd_export_active()) {
-        lv_label_set_text(s_hnd_status, "Sending handshake to Telegram...");
         return;
     }
     if (wifi_tools_hnd_captured()) {
         char mac[18];
         wifi_tools_hnd_client(mac);
         lv_label_set_text_fmt(s_hnd_status,
-                              "Captured from client %s - ready to send",
+                              "Captured from client %s - sent to Admin",
                               mac);
     } else if (wifi_tools_hnd_active()) {
         lv_label_set_text_fmt(s_hnd_status,
@@ -1930,11 +1924,7 @@ static void hnd_update_status(void)
 static void hnd_export_cb(lv_event_t *e)
 {
     (void)e;
-    if (hnd_export_active()) {
-        hnd_export_stop();
-    } else {
-        hnd_export_start();
-    }
+    hnd_export_send();
     hnd_update_status();
 }
 
@@ -2095,7 +2085,7 @@ static void create_hnd_page(void)
     lv_obj_add_event_cb(exp, hnd_export_cb, LV_EVENT_CLICKED, NULL);
     s_hnd_export_lbl = lv_label_create(exp);
     lv_obj_set_style_text_font(s_hnd_export_lbl, &lv_font_montserrat_14, 0);
-    lv_label_set_text(s_hnd_export_lbl, "Send to Telegram");
+    lv_label_set_text(s_hnd_export_lbl, "Send to Admin");
     lv_obj_center(s_hnd_export_lbl);
 
     s_hnd_list = lv_obj_create(s_hnd_page);
@@ -2638,8 +2628,9 @@ static void admin_page_refresh(void)
         } else {
             lv_obj_set_style_text_color(s_adm_info, lv_color_make(130, 130, 130), 0);
             lv_label_set_text(s_adm_info,
-                              "AP off. Enabling opens a WPA2 hotspot with a\n"
-                              "fresh M4NT1S-XXX password each time.");
+                              "AP off. Enabling opens a HIDDEN WPA2\n"
+                              "network (M4NT1S / M4NT1S-admin) - add it\n"
+                              "manually, it never appears in scans.");
         }
     }
 }

@@ -3,7 +3,6 @@
 #include "opsec.h"
 #include "ui_unlocked.h"
 #include "wifi_tools.h"
-#include "hnd_export.h"
 
 #include "esp_check.h"
 #include "esp_event.h"
@@ -335,7 +334,12 @@ static esp_err_t wifi_ensure_inited(void)
                                   // bounce buffer needs; 4 is enough for a
                                   // watch doing scans/chat/EAPOL sniffing
     cfg.dynamic_rx_buf_num = 6;   // default 32  (x 1600 B, scan-time RX)
-    cfg.dynamic_tx_buf_num = 8;   // default 32
+    cfg.dynamic_tx_buf_num = 12;  // default 32  - the DHCP offer/ack and
+                                  // captive-portal replies go out through
+                                  // this pool; too small and the first
+                                  // offer is dropped and the client sits
+                                  // in "obtaining IP address" through
+                                  // multi-second retry rounds
     cfg.mgmt_sbuf_num = 8;        // default 32  (min 6, max 32)
     ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "esp_wifi_init failed");
 
@@ -362,8 +366,6 @@ esp_err_t network_wifi_stop(void)
     // driver is torn down: stopping while a raw frame is in flight or
     // sniffer mode is still enabled deadlocks it.
     wifi_tools_stop_all();
-    // A Telegram send must be cancelled before the driver is torn down.
-    hnd_export_stop();
 
     if (s_state.wifi_active) {
         ESP_LOGI(TAG, "Wi-Fi stopping");
@@ -835,6 +837,9 @@ esp_err_t network_ap_start(const char *ssid, const char *pass)
         } else {
             cfg.ap.authmode = WIFI_AUTH_OPEN;
         }
+        // Hidden: the console network must not show up in scan lists.
+        // Connecting still works - the SSID is entered manually.
+        cfg.ap.ssid_hidden = 1;
         cfg.ap.max_connection = 4;
         cfg.ap.channel = 6;
         err = esp_wifi_set_mode(WIFI_MODE_AP);

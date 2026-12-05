@@ -622,6 +622,11 @@ static lv_obj_t *create_nfc_lora_page(lv_obj_t *parent)
 // ------------------------------------------------------------
 // Logs page (CLI-style console)
 // ------------------------------------------------------------
+const char *ui_log_get(void)
+{
+    return s_log_buf ? s_log_buf : "";
+}
+
 static void logs_clear_cb(lv_event_t *e)
 {
     // Same swipe guard as the grid buttons: a scroll starting on Clear

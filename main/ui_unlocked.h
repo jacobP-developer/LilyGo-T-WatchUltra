@@ -20,6 +20,10 @@ void ui_home(void);
 // task itself.
 void ui_log_append(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+// Full text of the Logs console (the page below home). Empty string when
+// the buffer was never allocated. Read-only - do not modify or free.
+const char *ui_log_get(void);
+
 #ifdef __cplusplus
 }
 #endif

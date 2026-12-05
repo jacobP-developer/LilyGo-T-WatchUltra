@@ -10,6 +10,7 @@
 #include "board_init.h"
 #include "board_config.h"
 #include "button_ctl.h"
+#include "hnd_export.h"
 #include "lock_ctl.h"
 #include "lora_ctl.h"
 #include "nfc_ctl.h"
@@ -214,6 +215,10 @@ void app_main(void)
         ui_locked_init();
     }
     lvgl_port_unlock();
+
+    // Handshake relay: completed 4-way handshake captures land in the
+    // Admin console's "Handshakes" page automatically.
+    hnd_export_init();
 
     // 8. Side buttons: DOWN = BOOT (GPIO0), UP = AXP2101 PWR short press.
     //    The lock-mode combo detector (UP UP DOWN DOWN UP -> PIN UI) gets

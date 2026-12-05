@@ -75,6 +75,17 @@ bool wifi_tools_hnd_captured(void);
 int  wifi_tools_hnd_clients(void);
 // Formatted MAC (or "" if none) of the client the handshake came from.
 void wifi_tools_hnd_client(char out[18]);
+// SSID of the AP the current/last capture ran against (or "").
+void wifi_tools_hnd_ssid(char out[33]);
+// Captured pair type ("M1+M2" / "M2+M3"), or "" when none held.
+const char *wifi_tools_hnd_pair(void);
+
+// Called from the capture worker when a complete handshake pair is
+// snapped (before the UI log line). Registered via ..._set_capture_cb.
+typedef void (*wifi_tools_hnd_capture_cb_t)(const char *ssid,
+                                            const char *client,
+                                            const char *pair);
+void wifi_tools_hnd_set_capture_cb(wifi_tools_hnd_capture_cb_t cb);
 
 // Build a pcap file (radiotap + 802.11, LINKTYPE 127) holding the two
 // captured EAPOL frames - the actual handshake, readable by aircrack-ng
