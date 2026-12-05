@@ -3,6 +3,7 @@
 #include "board_init.h"
 #include "network_ctl.h"
 #include "ui_pages.h"
+#include "assets/wallpaper_unlocked.h"
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -464,24 +465,45 @@ static lv_obj_t *create_home_page(lv_obj_t *parent)
     lv_obj_set_style_pad_all(page, 0, 0);
     lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
 
-    s_home_time_label = lv_label_create(page);
-    lv_obj_set_style_text_font(s_home_time_label, &lv_font_montserrat_48, 0);
-    lv_obj_set_style_text_color(s_home_time_label, lv_color_white(), 0);
-    lv_label_set_text(s_home_time_label, "12:34");
+    // M4NT1S logo wallpaper behind the clock/status labels.
+    lv_obj_t *wall = lv_image_create(page);
+    lv_image_set_src(wall, &wallpaper_unlocked);
+    lv_obj_set_pos(wall, 0, 0);
+    lv_obj_set_size(wall, LCD_H_RES, LCD_V_RES);
+    lv_obj_center(wall);
+    lv_obj_move_background(wall);
+
+    // Shared translucent backdrop so the text stays readable over the
+    // logo wallpaper.
+    lv_obj_t *time_lbl = lv_label_create(page);
+    s_home_time_label = time_lbl;
+    lv_obj_set_style_bg_color(time_lbl, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(time_lbl, LV_OPA_60, 0);
+    lv_obj_set_style_radius(time_lbl, 12, 0);
+    lv_obj_set_style_pad_hor(time_lbl, 14, 0);
+    lv_obj_set_style_pad_ver(time_lbl, 6, 0);
+    lv_obj_set_style_text_font(time_lbl, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(time_lbl, lv_color_white(), 0);
+    lv_label_set_text(time_lbl, "12:34");
     // Fixed-size bounding box, centered text. The built-in Montserrat fonts are
     // proportional, so without a fixed width the label resizes every minute and
     // LVGL's relayout between the old/new text areas produces mangled,
     // slanted-looking glyphs. A fixed box + CLIP + centered text keeps the
     // render stable regardless of which digits are shown ("1" vs "8").
     lv_obj_set_width(s_home_time_label, 320);
-    lv_obj_set_height(s_home_time_label, 60);
+    lv_obj_set_height(s_home_time_label, 72);
     lv_label_set_long_mode(s_home_time_label, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_align(s_home_time_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(s_home_time_label, LV_ALIGN_CENTER, 0, -30);
 
     s_home_date_label = lv_label_create(page);
+    lv_obj_set_style_bg_color(s_home_date_label, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_home_date_label, LV_OPA_60, 0);
+    lv_obj_set_style_radius(s_home_date_label, 12, 0);
+    lv_obj_set_style_pad_hor(s_home_date_label, 14, 0);
+    lv_obj_set_style_pad_ver(s_home_date_label, 4, 0);
     lv_obj_set_style_text_font(s_home_date_label, &lv_font_montserrat_20, 0);
-    lv_obj_set_style_text_color(s_home_date_label, lv_color_make(180, 180, 180), 0);
+    lv_obj_set_style_text_color(s_home_date_label, lv_color_white(), 0);
     lv_label_set_text(s_home_date_label, "Mon 01 Jan");
     lv_obj_set_width(s_home_date_label, 320);
     lv_label_set_long_mode(s_home_date_label, LV_LABEL_LONG_CLIP);
@@ -495,11 +517,16 @@ static lv_obj_t *create_home_page(lv_obj_t *parent)
     // 87% - Charging" vs "Battery 100%"), and without a fixed box LVGL's
     // relayout between old/new text areas mangles the proportional glyphs.
     s_home_status_label = lv_label_create(page);
+    lv_obj_set_style_bg_color(s_home_status_label, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_home_status_label, LV_OPA_60, 0);
+    lv_obj_set_style_radius(s_home_status_label, 12, 0);
+    lv_obj_set_style_pad_hor(s_home_status_label, 14, 0);
+    lv_obj_set_style_pad_ver(s_home_status_label, 4, 0);
     lv_obj_set_style_text_font(s_home_status_label, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(s_home_status_label, lv_color_make(100, 100, 100), 0);
+    lv_obj_set_style_text_color(s_home_status_label, lv_color_make(220, 220, 220), 0);
     lv_label_set_text(s_home_status_label, "Battery: --");
     lv_obj_set_width(s_home_status_label, 320);
-    lv_obj_set_height(s_home_status_label, 20);
+    lv_obj_set_height(s_home_status_label, 28);
     lv_label_set_long_mode(s_home_status_label, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_align(s_home_status_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(s_home_status_label, LV_ALIGN_BOTTOM_MID, 0, -30);

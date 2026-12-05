@@ -15,6 +15,18 @@ CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_QUAD=y
 CONFIG_SPIRAM_SPEED_80M=y
 
+# Let static buffers tagged EXT_RAM_BSS_ATTR live in PSRAM: internal RAM
+# is the scarce resource (LCD DMA bounce, Wi-Fi, BLE) and every KB of
+# .bss moved out of it is headroom for the LCD flush.
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+
+# ------------------------------------------------------------
+# Task watchdog: panic (reboot) instead of only logging. The one failure
+# mode that bricked the watch (LVGL blocked forever on a failed LCD
+# flush) is exactly a 5 s+ IDLE starvation - a reboot self-recovers it.
+# ------------------------------------------------------------
+CONFIG_ESP_TASK_WDT_PANIC=y
+
 # ------------------------------------------------------------
 # FreeRTOS
 # ------------------------------------------------------------
@@ -62,6 +74,13 @@ CONFIG_LV_USE_TILEVIEW=y
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
 CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+
+# ------------------------------------------------------------
+# mbedTLS: allocate TLS buffers (handshake ~40-50 KB) from PSRAM.
+# The default internal allocator starves the LCD's DMA bounce
+# allocation while the Telegram HTTPS export connects.
+# ------------------------------------------------------------
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 
 # ------------------------------------------------------------
 # Custom partition table: 3 MB app partition (16 MB flash)

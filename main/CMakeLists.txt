@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "ui_unlocked.c" "ui_pages.c" "board_init.c" "network_ctl.c" "time_ctl.c" "power_ctl.c" "button_ctl.c" "gps_ctl.c" "wifi_tools.c" "hnd_export.c" "lora_ctl.c" "nfc_ctl.c" "ble_spam.c" "opsec.c" "meshchat.c" "ui_meshcore.c" "ui_locked.c" "lock_ctl.c" "step_ctl.c" "sd_ctl.c" "admin_ctl.c" "usb_ctl.c" "assets/wallpaper_locked.c"
+    SRCS "main.c" "ui_unlocked.c" "ui_pages.c" "board_init.c" "network_ctl.c" "time_ctl.c" "power_ctl.c" "button_ctl.c" "gps_ctl.c" "wifi_tools.c" "hnd_export.c" "lora_ctl.c" "nfc_ctl.c" "ble_spam.c" "opsec.c" "meshchat.c" "ui_meshcore.c" "ui_locked.c" "lock_ctl.c" "step_ctl.c" "sd_ctl.c" "admin_ctl.c" "usb_ctl.c" "assets/wallpaper_locked.c" "assets/wallpaper_unlocked.c"
     INCLUDE_DIRS "."
     REQUIRES
         esp_lcd
