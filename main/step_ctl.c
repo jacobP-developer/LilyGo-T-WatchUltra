@@ -243,7 +243,24 @@ static void sensor_task(void *arg)
 {
     // Boot the sensor in this task: firmware upload is ~100 KB of I2C and
     // would stall the LVGL task for seconds.
-    s_booted = boot();
+    //
+    // A failed boot can leave the BHI260AP wedged and holding SDA low,
+    // which then breaks every device on the shared bus - including the
+    // touch controller, whose next failed read aborts the system (the
+    // LVGL port ESP_ERROR_CHECKs its touch polls). Power-cycle the 1.8 V
+    // rail between attempts: the rail dropping resets the sensor and
+    // releases the bus. (board_power_init also bus-clears SDA at boot for
+    // the case where the PREVIOUS boot was killed mid-transaction.)
+    for (int attempt = 1; attempt <= 3 && s_running; attempt++) {
+        s_booted = boot();
+        if (s_booted) {
+            break;
+        }
+        ESP_LOGW(TAG, "sensor boot failed (attempt %d/3) - power-cycling rail",
+                 attempt);
+        board_sensor_rail(false);
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
     if (s_booted) {
         bhy2_set_virt_sensor_cfg(BHY2_SENSOR_ID_STC, 1.0f, 0, &s_dev);
         ESP_LOGI(TAG, "step counter running");

@@ -1,4 +1,5 @@
 #include "ui_pages.h"
+#include "admin_ctl.h"
 #include "ble_spam.h"
 #include "board_config.h"
 #include "board_init.h"
@@ -13,7 +14,9 @@
 #include "time_ctl.h"
 #include "ui_meshcore.h"
 #include "ui_unlocked.h"
+#include "usb_ctl.h"
 #include "wifi_tools.h"
+#include "hnd_export.h"
 
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
@@ -41,7 +44,10 @@ static lv_obj_t *s_analyzer_page;
 static lv_obj_t *s_gps_page;
 static lv_obj_t *s_lora_page;
 static lv_obj_t *s_nfc_page;
-static lv_obj_t *s_deauth_page;
+static lv_obj_t *s_deauth_page;       // entry: "Select by channel" / "Select by BSSID"
+static lv_obj_t *s_deauth_ch_page;    // channel-mode target selection
+static lv_obj_t *s_deauth_bssid_page; // BSSID-mode target selection
+static lv_obj_t *s_hnd_page;          // handshake capture target selection
 static lv_obj_t *s_beacon_page;
 static lv_obj_t *s_beacon_ssid_page;
 static lv_obj_t *s_beacon_count_page;
@@ -81,6 +87,14 @@ static lv_obj_t *s_ana_status;
 static lv_obj_t *s_ana_list;
 static int s_ana_ap_count = -1;
 
+// Admin page (web console toggle)
+static lv_obj_t *s_admin_page;
+static lv_obj_t *s_adm_toggle;
+static lv_obj_t *s_adm_toggle_lbl;
+static lv_obj_t *s_adm_info;
+static lv_obj_t *s_adm_usb_toggle;
+static lv_obj_t *s_adm_usb_toggle_lbl;
+
 // GPS page
 static lv_obj_t *s_gps_status;
 static lv_obj_t *s_gps_fix;
@@ -93,6 +107,8 @@ static lv_obj_t *s_gps_time;
 
 // Shade brightness slider
 static lv_obj_t *s_bri_slider;
+// Shade auto-sleep (inactivity timeout) switch
+static lv_obj_t *s_aslp_switch;
 
 // ------------------------------------------------------------
 // Small helpers
@@ -104,10 +120,13 @@ static void page_show(lv_obj_t *page)
     // press never reveals a stale page underneath.
     lv_obj_t *pages[] = { s_wifi_page, s_time_page, s_power_page,
                           s_analyzer_page, s_gps_page,
-                          s_lora_page, s_nfc_page, s_deauth_page, s_beacon_page,
+                          s_lora_page, s_nfc_page, s_deauth_page,
+                          s_deauth_ch_page, s_deauth_bssid_page,
+                          s_hnd_page,
+                          s_beacon_page,
                           s_beacon_ssid_page, s_beacon_count_page, s_blespam_page,
-                          s_mesh_page };
-    for (int i = 0; i < 13; i++) {
+                          s_mesh_page, s_admin_page };
+    for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
         if (pages[i] && pages[i] != page) {
             lv_obj_add_flag(pages[i], LV_OBJ_FLAG_HIDDEN);
         }
@@ -115,6 +134,8 @@ static void page_show(lv_obj_t *page)
     lv_obj_remove_flag(page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(page);
 }
+
+static void admin_page_refresh(void);
 
 void ui_pages_open_analyzer(void)
 {
@@ -151,6 +172,13 @@ void ui_pages_open_deauth(void)
     }
 }
 
+void ui_pages_open_handshake(void)
+{
+    if (s_hnd_page) {
+        page_show(s_hnd_page);
+    }
+}
+
 void ui_pages_open_beacon(void)
 {
     if (s_beacon_page) {
@@ -172,6 +200,14 @@ void ui_pages_open_meshchat(void)
     }
 }
 
+void ui_pages_open_admin(void)
+{
+    if (s_admin_page) {
+        page_show(s_admin_page);
+        admin_page_refresh();
+    }
+}
+
 static void back_btn_cb(lv_event_t *e)
 {
     lv_obj_t *page = (lv_obj_t *)lv_event_get_user_data(e);
@@ -180,8 +216,20 @@ static void back_btn_cb(lv_event_t *e)
     }
 }
 
-// Generic full-screen sub-page with a title and a Back button.
-static lv_obj_t *create_sub_page(const char *title)
+// Back that returns to a parent page (two-level flows like Deauth ->
+// mode selection) instead of straight to the home screen.
+static void back_to_page_cb(lv_event_t *e)
+{
+    lv_obj_t *target = (lv_obj_t *)lv_event_get_user_data(e);
+    if (target) {
+        page_show(target);
+    }
+}
+
+// Generic full-screen sub-page with a title and a Back button. With
+// back_target set, Back returns to that page; otherwise it hides the
+// page (returning to whatever is underneath, normally the home screen).
+static lv_obj_t *create_sub_page2(const char *title, lv_obj_t *back_target)
 {
     lv_obj_t *page = lv_obj_create(s_scr);
     lv_obj_set_size(page, LCD_H_RES, LCD_V_RES);
@@ -210,7 +258,8 @@ static lv_obj_t *create_sub_page(const char *title)
     lv_obj_set_size(back, 80, 36);
     lv_obj_set_style_bg_color(back, lv_color_make(60, 60, 60), 0);
     lv_obj_set_style_radius(back, 10, 0);
-    lv_obj_add_event_cb(back, back_btn_cb, LV_EVENT_CLICKED, page);
+    lv_obj_add_event_cb(back, back_target ? back_to_page_cb : back_btn_cb,
+                        LV_EVENT_CLICKED, back_target ? back_target : page);
     lv_obj_t *back_lbl = lv_label_create(back);
     lv_obj_set_style_text_font(back_lbl, &lv_font_montserrat_14, 0);
     lv_label_set_text(back_lbl, "< Back");
@@ -222,6 +271,12 @@ static lv_obj_t *create_sub_page(const char *title)
     lv_label_set_text(lbl, title);
 
     return page;
+}
+
+// Same sub-page, but Back just hides it (original behaviour).
+static lv_obj_t *create_sub_page(const char *title)
+{
+    return create_sub_page2(title, NULL);
 }
 
 // ------------------------------------------------------------
@@ -350,6 +405,13 @@ static void bri_slider_cb(lv_event_t *e)
     power_set_brightness((uint8_t)lv_slider_get_value(s_bri_slider));
 }
 
+static void aslp_switch_cb(lv_event_t *e)
+{
+    (void)e;
+    power_ctl_autosleep_set_enabled(
+        lv_obj_has_state(s_aslp_switch, LV_STATE_CHECKED));
+}
+
 static void create_shade(void)
 {
     s_shade = lv_obj_create(s_scr);
@@ -405,6 +467,22 @@ static void create_shade(void)
     lv_slider_set_value(s_bri_slider, power_get_brightness(), LV_ANIM_OFF);
     lv_obj_add_event_cb(s_bri_slider, bri_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
+    // Auto-sleep (15 s inactivity timeout) on/off, e.g. while reading the
+    // Logs console. Persisted in NVS by power_ctl.
+    lv_obj_t *as_lbl = lv_label_create(s_shade);
+    lv_obj_set_style_text_font(as_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(as_lbl, lv_color_make(160, 160, 160), 0);
+    lv_label_set_text(as_lbl, "Auto-sleep (15 s inactivity)");
+    lv_obj_align(as_lbl, LV_ALIGN_TOP_LEFT, 16, 376);
+
+    s_aslp_switch = lv_switch_create(s_shade);
+    lv_obj_set_size(s_aslp_switch, 52, 28);
+    lv_obj_align(s_aslp_switch, LV_ALIGN_TOP_RIGHT, -16, 370);
+    if (power_ctl_autosleep_is_enabled()) {
+        lv_obj_add_state(s_aslp_switch, LV_STATE_CHECKED);
+    }
+    lv_obj_add_event_cb(s_aslp_switch, aslp_switch_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
     lv_obj_t *hint = lv_label_create(s_shade);
     lv_obj_set_style_text_font(hint, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(hint, lv_color_make(120, 120, 120), 0);
@@ -425,11 +503,15 @@ void ui_pages_close_overlays(void)
     if (s_lora_page) lv_obj_add_flag(s_lora_page, LV_OBJ_FLAG_HIDDEN);
     if (s_nfc_page) lv_obj_add_flag(s_nfc_page, LV_OBJ_FLAG_HIDDEN);
     if (s_deauth_page) lv_obj_add_flag(s_deauth_page, LV_OBJ_FLAG_HIDDEN);
+    if (s_deauth_ch_page) lv_obj_add_flag(s_deauth_ch_page, LV_OBJ_FLAG_HIDDEN);
+    if (s_deauth_bssid_page) lv_obj_add_flag(s_deauth_bssid_page, LV_OBJ_FLAG_HIDDEN);
+    if (s_hnd_page) lv_obj_add_flag(s_hnd_page, LV_OBJ_FLAG_HIDDEN);
     if (s_beacon_page) lv_obj_add_flag(s_beacon_page, LV_OBJ_FLAG_HIDDEN);
     if (s_beacon_ssid_page) lv_obj_add_flag(s_beacon_ssid_page, LV_OBJ_FLAG_HIDDEN);
     if (s_beacon_count_page) lv_obj_add_flag(s_beacon_count_page, LV_OBJ_FLAG_HIDDEN);
     if (s_blespam_page) lv_obj_add_flag(s_blespam_page, LV_OBJ_FLAG_HIDDEN);
     if (s_mesh_page) lv_obj_add_flag(s_mesh_page, LV_OBJ_FLAG_HIDDEN);
+    if (s_admin_page) lv_obj_add_flag(s_admin_page, LV_OBJ_FLAG_HIDDEN);
     // Call ui_meshcore_exit if the MeshCore screen is open
     if (ui_meshcore_is_open()) {
         ui_meshcore_exit();
@@ -1394,7 +1476,20 @@ static char s_deauth_ssid[33];
 static bool s_deauth_sel_valid;
 static int s_deauth_ap_count_shown = -1;
 
-static void deauth_update_btn(void)
+// Entry page ("Select by channel" / "Select by BSSID")
+static lv_obj_t *s_deauth_entry_status;
+// BSSID-mode page
+static lv_obj_t *s_deauth_b_status;
+static lv_obj_t *s_deauth_b_btn_lbl;
+static lv_obj_t *s_deauth_b_list;
+static int s_deauth_b_ap_count_shown = -1;
+// Short description of the running BSSID-mode target, for the status line.
+static char s_deauth_b_desc[96];
+
+// Shared status refresh for all three deauth pages (entry, channel
+// mode, BSSID mode): the running state is one global (mode 1 or 4 in
+// wifi_tools), so every open page shows the same frames-sent counter.
+static void deauth_update_status(void)
 {
     if (s_deauth_btn_lbl) {
         lv_label_set_text(s_deauth_btn_lbl,
@@ -1408,6 +1503,29 @@ static void deauth_update_btn(void)
         } else {
             lv_label_set_text(s_deauth_status, "Inactive");
         }
+    }
+    if (s_deauth_entry_status) {
+        if (wifi_tools_deauth_active()) {
+            lv_label_set_text_fmt(s_deauth_entry_status,
+                                  "Running - %lu frames sent",
+                                  (unsigned long)wifi_tools_frames_sent());
+        } else {
+            lv_label_set_text(s_deauth_entry_status,
+                              "Inactive - authorized networks only");
+        }
+    }
+    if (s_deauth_b_status) {
+        if (wifi_tools_deauth_active()) {
+            lv_label_set_text_fmt(s_deauth_b_status, "%s - %lu frames",
+                                  s_deauth_b_desc,
+                                  (unsigned long)wifi_tools_frames_sent());
+        } else {
+            lv_label_set_text(s_deauth_b_status, "Tap an AP to start");
+        }
+    }
+    if (s_deauth_b_btn_lbl) {
+        lv_label_set_text(s_deauth_b_btn_lbl,
+                          wifi_tools_deauth_active() ? "Stop" : "Stopped");
     }
 }
 
@@ -1432,7 +1550,7 @@ static void deauth_startstop_cb(lv_event_t *e)
             ui_log_append("Deauth: start failed (%s)", esp_err_to_name(err));
         }
     }
-    deauth_update_btn();
+    deauth_update_status();
 }
 
 static void deauth_row_cb(lv_event_t *e)
@@ -1501,26 +1619,222 @@ static void deauth_refresh(void)
         s_deauth_ap_count_shown = n;
         deauth_rebuild_list();
     }
-    deauth_update_btn();
+    deauth_update_status();
 }
 
-static void create_deauth_page(void)
+// ------------------------------------------------------------
+// BSSID-mode deauth: target one AP by BSSID, bursts rotate across
+// every channel it was seen on.
+// ------------------------------------------------------------
+
+static void deauth_bssid_stop_cb(lv_event_t *e)
 {
+    (void)e;
+    if (wifi_tools_deauth_active()) {
+        wifi_tools_deauth_stop();
+        ui_log_append("Deauth: stopped");
+    }
+    deauth_update_status();
+}
+
+static void deauth_bssid_row_cb(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    wifi_ap_record_t aps[NETWORK_MAX_APS];
+    int n = network_wifi_get_aps(aps, NETWORK_MAX_APS);
+    if (idx < 0 || idx >= n) {
+        return;
+    }
+
+    uint8_t bssid[6];
+    memcpy(bssid, aps[idx].bssid, 6);
+
+    // Every channel this BSSID was seen on in the last scan, deduped.
+    // A router heard on several channels (multi-band virtual BSSIDs,
+    // channel-switching APs) gets its deauths spread over all of them.
+    uint8_t chans[13];
+    int nch = 0;
+    for (int i = 0; i < n && nch < 13; i++) {
+        if (memcmp(aps[i].bssid, bssid, 6) != 0) {
+            continue;
+        }
+        uint8_t ch = aps[i].primary;
+        bool have = false;
+        for (int j = 0; j < nch; j++) {
+            if (chans[j] == ch) {
+                have = true;
+                break;
+            }
+        }
+        if (!have && ch >= 1 && ch <= 13) {
+            chans[nch++] = ch;
+        }
+    }
+    if (nch == 0) {
+        return;
+    }
+
+    char ssid[33];
+    memcpy(ssid, aps[idx].ssid, 32);
+    ssid[32] = '\0';
+    if (!ssid[0]) {
+        snprintf(ssid, sizeof(ssid), "(hidden)");
+    }
+
+    esp_err_t err = wifi_tools_deauth_start_multichannel(bssid, chans, nch);
+    if (err == ESP_OK) {
+        char chlist[64];
+        int off = 0;
+        for (int i = 0; i < nch; i++) {
+            off += snprintf(chlist + off, sizeof(chlist) - off, "%s%u",
+                            i ? "," : "", chans[i]);
+        }
+        snprintf(s_deauth_b_desc, sizeof(s_deauth_b_desc),
+                 "%.16s (ch %s)", ssid, chlist);
+        ui_log_append("Deauth: %s rotating ch %s", ssid, chlist);
+    } else if (err == ESP_ERR_INVALID_STATE) {
+        ui_log_append("Deauth: Wi-Fi is off - turn it on first");
+    } else {
+        ui_log_append("Deauth: start failed (%s)", esp_err_to_name(err));
+    }
+    deauth_update_status();
+}
+
+static void deauth_bssid_rebuild_list(void)
+{
+    if (s_deauth_b_list == NULL) {
+        return;
+    }
+    lv_obj_clean(s_deauth_b_list);
+    wifi_ap_record_t aps[NETWORK_MAX_APS];
+    int n = network_wifi_get_aps(aps, NETWORK_MAX_APS);
+    if (n == 0) {
+        lv_obj_t *lbl = lv_label_create(s_deauth_b_list);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_make(130, 130, 130), 0);
+        lv_label_set_text(lbl, "No scan data. Scan on the Wi-Fi page first.");
+        return;
+    }
+    // One row per unique BSSID: the same BSSID can appear in several
+    // scan records (one per channel it was heard on).
+    for (int i = 0; i < n; i++) {
+        bool dup = false;
+        for (int j = 0; j < i; j++) {
+            if (memcmp(aps[j].bssid, aps[i].bssid, 6) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        char ssid[33];
+        memcpy(ssid, aps[i].ssid, 32);
+        ssid[32] = '\0';
+        if (!ssid[0]) {
+            snprintf(ssid, sizeof(ssid), "(hidden)");
+        }
+        lv_obj_t *row = lv_button_create(s_deauth_b_list);
+        lv_obj_set_size(row, LCD_H_RES - 64, 40);
+        lv_obj_set_style_bg_color(row, lv_color_make(35, 35, 35), 0);
+        lv_obj_set_style_radius(row, 8, 0);
+        lv_obj_add_event_cb(row, deauth_bssid_row_cb, LV_EVENT_CLICKED,
+                            (void *)(intptr_t)i);
+        lv_obj_t *lbl = lv_label_create(row);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+        lv_label_set_text_fmt(lbl, "%.16s  %02X:%02X:%02X:%02X:%02X:%02X",
+                              ssid,
+                              aps[i].bssid[0], aps[i].bssid[1],
+                              aps[i].bssid[2], aps[i].bssid[3],
+                              aps[i].bssid[4], aps[i].bssid[5]);
+        lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 8, 0);
+    }
+}
+
+static void deauth_bssid_refresh(void)
+{
+    wifi_ap_record_t aps[NETWORK_MAX_APS];
+    int n = network_wifi_get_aps(aps, NETWORK_MAX_APS);
+    if (n != s_deauth_b_ap_count_shown) {
+        s_deauth_b_ap_count_shown = n;
+        deauth_bssid_rebuild_list();
+    }
+    deauth_update_status();
+}
+
+// ------------------------------------------------------------
+// Deauth entry page: choose targeting mode. The channel-mode page is
+// the original deauth page; BSSID mode is the new multi-channel one.
+// ------------------------------------------------------------
+
+static void deauth_open_channel_cb(lv_event_t *e)
+{
+    (void)e;
+    page_show(s_deauth_ch_page);
+}
+
+static void deauth_open_bssid_cb(lv_event_t *e)
+{
+    (void)e;
+    page_show(s_deauth_bssid_page);
+}
+
+static void create_deauth_pages(void)
+{
+    // Entry page: pick the targeting mode.
     s_deauth_page = create_sub_page("Deauth");
 
-    s_deauth_status = lv_label_create(s_deauth_page);
+    s_deauth_entry_status = lv_label_create(s_deauth_page);
+    lv_obj_set_style_text_font(s_deauth_entry_status, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_deauth_entry_status, lv_color_make(160, 160, 160), 0);
+    lv_label_set_text(s_deauth_entry_status, "Inactive - authorized networks only");
+
+    lv_obj_t *by_ch = lv_button_create(s_deauth_page);
+    lv_obj_set_size(by_ch, LCD_H_RES - 64, 72);
+    lv_obj_set_style_bg_color(by_ch, lv_color_make(60, 60, 60), 0);
+    lv_obj_set_style_bg_color(by_ch, lv_color_make(90, 90, 90), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(by_ch, 12, 0);
+    lv_obj_add_event_cb(by_ch, deauth_open_channel_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *by_ch_l = lv_label_create(by_ch);
+    lv_obj_set_style_text_font(by_ch_l, &lv_font_montserrat_16, 0);
+    lv_label_set_text(by_ch_l, "Select by channel");
+    lv_obj_center(by_ch_l);
+
+    lv_obj_t *by_bssid = lv_button_create(s_deauth_page);
+    lv_obj_set_size(by_bssid, LCD_H_RES - 64, 72);
+    lv_obj_set_style_bg_color(by_bssid, lv_color_make(60, 60, 60), 0);
+    lv_obj_set_style_bg_color(by_bssid, lv_color_make(90, 90, 90), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(by_bssid, 12, 0);
+    lv_obj_add_event_cb(by_bssid, deauth_open_bssid_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *by_bssid_l = lv_label_create(by_bssid);
+    lv_obj_set_style_text_font(by_bssid_l, &lv_font_montserrat_16, 0);
+    lv_label_set_text(by_bssid_l, "Select by BSSID");
+    lv_obj_center(by_bssid_l);
+
+    lv_obj_t *hint = lv_label_create(s_deauth_page);
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(hint, lv_color_make(120, 120, 120), 0);
+    lv_label_set_text(hint,
+                      "Channel: pin one channel.\n"
+                      "BSSID: rotate all seen channels.");
+    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+
+    // Channel-mode page (the original deauth page).
+    s_deauth_ch_page = create_sub_page2("By channel", s_deauth_page);
+
+    s_deauth_status = lv_label_create(s_deauth_ch_page);
     lv_obj_set_style_text_font(s_deauth_status, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_deauth_status, lv_color_make(160, 160, 160), 0);
     lv_label_set_text(s_deauth_status, "Inactive - authorized networks only");
 
-    s_deauth_target = lv_label_create(s_deauth_page);
+    s_deauth_target = lv_label_create(s_deauth_ch_page);
     lv_obj_set_width(s_deauth_target, LCD_H_RES - 64);
     lv_label_set_long_mode(s_deauth_target, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_font(s_deauth_target, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_deauth_target, lv_color_make(240, 180, 80), 0);
     lv_label_set_text(s_deauth_target, "Target: none - tap an AP below");
 
-    lv_obj_t *start = lv_button_create(s_deauth_page);
+    lv_obj_t *start = lv_button_create(s_deauth_ch_page);
     lv_obj_set_size(start, 220, 44);
     lv_obj_set_style_bg_color(start, lv_color_make(120, 40, 40), 0);
     lv_obj_add_event_cb(start, deauth_startstop_cb, LV_EVENT_CLICKED, NULL);
@@ -1529,7 +1843,7 @@ static void create_deauth_page(void)
     lv_label_set_text(s_deauth_btn_lbl, "Start deauth");
     lv_obj_center(s_deauth_btn_lbl);
 
-    s_deauth_list = lv_obj_create(s_deauth_page);
+    s_deauth_list = lv_obj_create(s_deauth_ch_page);
     lv_obj_set_size(s_deauth_list, LCD_H_RES - 32, LCD_V_RES - 280);
     lv_obj_set_style_bg_color(s_deauth_list, lv_color_black(), 0);
     lv_obj_set_style_border_width(s_deauth_list, 0, 0);
@@ -1537,6 +1851,261 @@ static void create_deauth_page(void)
     lv_obj_set_scroll_dir(s_deauth_list, LV_DIR_VER);
     lv_obj_set_flex_flow(s_deauth_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(s_deauth_list, 6, 0);
+
+    // BSSID-mode page.
+    s_deauth_bssid_page = create_sub_page2("By BSSID", s_deauth_page);
+
+    s_deauth_b_status = lv_label_create(s_deauth_bssid_page);
+    lv_obj_set_style_text_font(s_deauth_b_status, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_deauth_b_status, lv_color_make(160, 160, 160), 0);
+    lv_label_set_text(s_deauth_b_status, "Tap an AP to start");
+
+    lv_obj_t *stop = lv_button_create(s_deauth_bssid_page);
+    lv_obj_set_size(stop, 220, 44);
+    lv_obj_set_style_bg_color(stop, lv_color_make(120, 40, 40), 0);
+    lv_obj_add_event_cb(stop, deauth_bssid_stop_cb, LV_EVENT_CLICKED, NULL);
+    s_deauth_b_btn_lbl = lv_label_create(stop);
+    lv_obj_set_style_text_font(s_deauth_b_btn_lbl, &lv_font_montserrat_14, 0);
+    lv_label_set_text(s_deauth_b_btn_lbl, "Stopped");
+    lv_obj_center(s_deauth_b_btn_lbl);
+
+    s_deauth_b_list = lv_obj_create(s_deauth_bssid_page);
+    lv_obj_set_size(s_deauth_b_list, LCD_H_RES - 32, LCD_V_RES - 280);
+    lv_obj_set_style_bg_color(s_deauth_b_list, lv_color_black(), 0);
+    lv_obj_set_style_border_width(s_deauth_b_list, 0, 0);
+    lv_obj_set_style_pad_all(s_deauth_b_list, 8, 0);
+    lv_obj_set_scroll_dir(s_deauth_b_list, LV_DIR_VER);
+    lv_obj_set_flex_flow(s_deauth_b_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_deauth_b_list, 6, 0);
+}
+
+// ------------------------------------------------------------
+// Handshake capture page: same target list as deauth BSSID mode.
+// Tapping an AP starts deauth bursts + EAPOL sniffing; the run
+// self-stops when any client completes a 4-way handshake.
+// ------------------------------------------------------------
+static lv_obj_t *s_hnd_status;
+static lv_obj_t *s_hnd_btn_lbl;
+static lv_obj_t *s_hnd_export_lbl;
+static lv_obj_t *s_hnd_list;
+static int s_hnd_ap_count_shown = -1;
+static char s_hnd_desc[96];
+
+static void hnd_update_status(void)
+{
+    if (s_hnd_btn_lbl) {
+        lv_label_set_text(s_hnd_btn_lbl,
+                          wifi_tools_hnd_active() ? "Stop" : "Stopped");
+    }
+    if (s_hnd_export_lbl) {
+        lv_label_set_text(s_hnd_export_lbl,
+                          hnd_export_active() ? "Stop send"
+                                              : "Send to Telegram");
+    }
+    if (s_hnd_status == NULL) {
+        return;
+    }
+    if (hnd_export_active()) {
+        lv_label_set_text(s_hnd_status, "Sending handshake to Telegram...");
+        return;
+    }
+    if (wifi_tools_hnd_captured()) {
+        char mac[18];
+        wifi_tools_hnd_client(mac);
+        lv_label_set_text_fmt(s_hnd_status,
+                              "Captured from client %s - ready to send",
+                              mac);
+    } else if (wifi_tools_hnd_active()) {
+        lv_label_set_text_fmt(s_hnd_status,
+                              "%s - clients seen: %d - %lu frames",
+                              s_hnd_desc,
+                              wifi_tools_hnd_clients(),
+                              (unsigned long)wifi_tools_frames_sent());
+    } else {
+        lv_label_set_text(s_hnd_status,
+                          "Tap an AP to capture (own AP only!)");
+    }
+}
+
+static void hnd_export_cb(lv_event_t *e)
+{
+    (void)e;
+    if (hnd_export_active()) {
+        hnd_export_stop();
+    } else {
+        hnd_export_start();
+    }
+    hnd_update_status();
+}
+
+static void hnd_stop_cb(lv_event_t *e)
+{
+    (void)e;
+    if (wifi_tools_hnd_active()) {
+        wifi_tools_hnd_stop();
+        ui_log_append("Handshake: stopped");
+    }
+    hnd_update_status();
+}
+
+static void hnd_row_cb(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    wifi_ap_record_t aps[NETWORK_MAX_APS];
+    int n = network_wifi_get_aps(aps, NETWORK_MAX_APS);
+    if (idx < 0 || idx >= n) {
+        return;
+    }
+
+    uint8_t bssid[6];
+    memcpy(bssid, aps[idx].bssid, 6);
+
+    // Every channel this BSSID was seen on in the last scan, deduped -
+    // same logic as deauth BSSID mode, so a multi-channel AP is covered.
+    uint8_t chans[13];
+    int nch = 0;
+    for (int i = 0; i < n && nch < 13; i++) {
+        if (memcmp(aps[i].bssid, bssid, 6) != 0) {
+            continue;
+        }
+        uint8_t ch = aps[i].primary;
+        bool have = false;
+        for (int j = 0; j < nch; j++) {
+            if (chans[j] == ch) {
+                have = true;
+                break;
+            }
+        }
+        if (!have && ch >= 1 && ch <= 13) {
+            chans[nch++] = ch;
+        }
+    }
+    if (nch == 0) {
+        return;
+    }
+
+    char ssid[33];
+    memcpy(ssid, aps[idx].ssid, 32);
+    ssid[32] = '\0';
+    if (!ssid[0]) {
+        snprintf(ssid, sizeof(ssid), "(hidden)");
+    }
+
+    esp_err_t err = wifi_tools_hnd_start(bssid, chans, nch, ssid);
+    if (err == ESP_OK) {
+        char chlist[64];
+        int off = 0;
+        for (int i = 0; i < nch; i++) {
+            off += snprintf(chlist + off, sizeof(chlist) - off, "%s%u",
+                            i ? "," : "", chans[i]);
+        }
+        snprintf(s_hnd_desc, sizeof(s_hnd_desc), "%.16s (ch %s)", ssid, chlist);
+        ui_log_append("Handshake: listening on %s (ch %s) - deauth bursts on",
+                      ssid, chlist);
+    } else if (err == ESP_ERR_INVALID_STATE) {
+        ui_log_append("Handshake: Wi-Fi is off - turn it on first");
+    } else {
+        ui_log_append("Handshake: start failed (%s)", esp_err_to_name(err));
+    }
+    hnd_update_status();
+}
+
+static void hnd_rebuild_list(void)
+{
+    if (s_hnd_list == NULL) {
+        return;
+    }
+    lv_obj_clean(s_hnd_list);
+    wifi_ap_record_t aps[NETWORK_MAX_APS];
+    int n = network_wifi_get_aps(aps, NETWORK_MAX_APS);
+    if (n == 0) {
+        lv_obj_t *lbl = lv_label_create(s_hnd_list);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_make(130, 130, 130), 0);
+        lv_label_set_text(lbl, "No scan data. Scan on the Wi-Fi page first.");
+        return;
+    }
+    // One row per unique BSSID (a BSSID can appear once per channel).
+    for (int i = 0; i < n; i++) {
+        bool dup = false;
+        for (int j = 0; j < i; j++) {
+            if (memcmp(aps[j].bssid, aps[i].bssid, 6) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        char ssid[33];
+        memcpy(ssid, aps[i].ssid, 32);
+        ssid[32] = '\0';
+        if (!ssid[0]) {
+            snprintf(ssid, sizeof(ssid), "(hidden)");
+        }
+        lv_obj_t *row = lv_button_create(s_hnd_list);
+        lv_obj_set_size(row, LCD_H_RES - 64, 40);
+        lv_obj_set_style_bg_color(row, lv_color_make(35, 35, 35), 0);
+        lv_obj_set_style_radius(row, 8, 0);
+        lv_obj_add_event_cb(row, hnd_row_cb, LV_EVENT_CLICKED,
+                            (void *)(intptr_t)i);
+        lv_obj_t *lbl = lv_label_create(row);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+        lv_label_set_text_fmt(lbl, "%.16s  %02X:%02X:%02X:%02X:%02X:%02X",
+                              ssid,
+                              aps[i].bssid[0], aps[i].bssid[1],
+                              aps[i].bssid[2], aps[i].bssid[3],
+                              aps[i].bssid[4], aps[i].bssid[5]);
+        lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 8, 0);
+    }
+}
+
+static void hnd_refresh(void)
+{
+    wifi_ap_record_t aps[NETWORK_MAX_APS];
+    int n = network_wifi_get_aps(aps, NETWORK_MAX_APS);
+    if (n != s_hnd_ap_count_shown) {
+        s_hnd_ap_count_shown = n;
+        hnd_rebuild_list();
+    }
+    hnd_update_status();
+}
+
+static void create_hnd_page(void)
+{
+    s_hnd_page = create_sub_page("Handshake");
+
+    s_hnd_status = lv_label_create(s_hnd_page);
+    lv_obj_set_style_text_font(s_hnd_status, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_hnd_status, lv_color_make(160, 160, 160), 0);
+    lv_label_set_text(s_hnd_status, "Tap an AP to capture (own AP only!)");
+
+    lv_obj_t *stop = lv_button_create(s_hnd_page);
+    lv_obj_set_size(stop, 220, 44);
+    lv_obj_set_style_bg_color(stop, lv_color_make(120, 40, 40), 0);
+    lv_obj_add_event_cb(stop, hnd_stop_cb, LV_EVENT_CLICKED, NULL);
+    s_hnd_btn_lbl = lv_label_create(stop);
+    lv_obj_set_style_text_font(s_hnd_btn_lbl, &lv_font_montserrat_14, 0);
+    lv_label_set_text(s_hnd_btn_lbl, "Stopped");
+    lv_obj_center(s_hnd_btn_lbl);
+
+    lv_obj_t *exp = lv_button_create(s_hnd_page);
+    lv_obj_set_size(exp, 220, 44);
+    lv_obj_set_style_bg_color(exp, lv_color_make(40, 110, 50), 0);
+    lv_obj_add_event_cb(exp, hnd_export_cb, LV_EVENT_CLICKED, NULL);
+    s_hnd_export_lbl = lv_label_create(exp);
+    lv_obj_set_style_text_font(s_hnd_export_lbl, &lv_font_montserrat_14, 0);
+    lv_label_set_text(s_hnd_export_lbl, "Send to Telegram");
+    lv_obj_center(s_hnd_export_lbl);
+
+    s_hnd_list = lv_obj_create(s_hnd_page);
+    lv_obj_set_size(s_hnd_list, LCD_H_RES - 32, LCD_V_RES - 340);
+    lv_obj_set_style_bg_color(s_hnd_list, lv_color_black(), 0);
+    lv_obj_set_style_border_width(s_hnd_list, 0, 0);
+    lv_obj_set_style_pad_all(s_hnd_list, 8, 0);
+    lv_obj_set_scroll_dir(s_hnd_list, LV_DIR_VER);
+    lv_obj_set_flex_flow(s_hnd_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_hnd_list, 6, 0);
 }
 
 // ------------------------------------------------------------
@@ -2015,6 +2584,111 @@ static void create_mesh_page(void)
 }
 
 // ------------------------------------------------------------
+// Admin page (web console toggle)
+// ------------------------------------------------------------
+
+static void admin_toggle_cb(lv_event_t *e)
+{
+    (void)e;
+    admin_ctl_toggle();
+    // Optimistic label; admin_page_refresh() corrects it within 500 ms.
+    lv_label_set_text(s_adm_toggle_lbl, admin_ctl_is_active()
+                      ? "STOPPING..." : "STARTING...");
+}
+
+// USB port toggle on the Admin page: green while the port is live
+// (default), red while the data pins are detached. The detached state
+// persists across reboots and cold boots (NVS).
+static void usb_toggle_cb(lv_event_t *e)
+{
+    (void)e;
+    usb_ctl_toggle();
+    admin_page_refresh();
+}
+
+static void admin_page_refresh(void)
+{
+    if (s_admin_page == NULL || s_adm_toggle == NULL) {
+        return;
+    }
+    bool active = admin_ctl_is_active();
+    lv_obj_set_style_bg_color(s_adm_toggle, lv_color_make(active ? 30 : 45, active ? 120 : 45, active ? 60 : 70), 0);
+    lv_label_set_text(s_adm_toggle_lbl, active
+                      ? "ADMIN AP: ON\nTAP TO STOP"
+                      : "ADMIN AP: OFF\nTAP TO START");
+
+    if (s_adm_usb_toggle && s_adm_usb_toggle_lbl) {
+        bool usb_off = usb_ctl_is_disabled();
+        lv_obj_set_style_bg_color(s_adm_usb_toggle,
+                                  usb_off ? lv_color_make(150, 30, 30)
+                                          : lv_color_make(20, 120, 45), 0);
+        lv_label_set_text(s_adm_usb_toggle_lbl, usb_off
+                          ? "USB PORT: DISABLED\nTAP TO RESTORE"
+                          : "USB PORT: ACTIVE\nTAP TO HIDE");
+    }
+
+    if (s_adm_info) {
+        if (active) {
+            lv_obj_set_style_text_color(s_adm_info, lv_color_make(120, 220, 120), 0);
+            lv_label_set_text_fmt(s_adm_info,
+                                  "SSID: %s\nPass: %s\nIP: 192.168.4.1  Clients: %d\n"
+                                  "Connect a device - the console opens itself",
+                                  admin_ctl_ssid(), admin_ctl_password(),
+                                  admin_ctl_station_count());
+        } else {
+            lv_obj_set_style_text_color(s_adm_info, lv_color_make(130, 130, 130), 0);
+            lv_label_set_text(s_adm_info,
+                              "AP off. Enabling opens a WPA2 hotspot with a\n"
+                              "fresh M4NT1S-XXX password each time.");
+        }
+    }
+}
+
+static void create_admin_page(void)
+{
+    s_admin_page = create_sub_page("Admin");
+    admin_ctl_init();
+
+    // The big toggle: full content width, ~1/3 of the screen height.
+    s_adm_toggle = lv_button_create(s_admin_page);
+    lv_obj_set_size(s_adm_toggle, LCD_H_RES - 32, 150);
+    lv_obj_set_style_bg_color(s_adm_toggle, lv_color_make(45, 45, 70), 0);
+    lv_obj_set_style_bg_color(s_adm_toggle, lv_color_make(70, 70, 100), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(s_adm_toggle, 24, 0);
+    lv_obj_add_event_cb(s_adm_toggle, admin_toggle_cb, LV_EVENT_CLICKED, NULL);
+
+    s_adm_toggle_lbl = lv_label_create(s_adm_toggle);
+    lv_obj_set_style_text_font(s_adm_toggle_lbl, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(s_adm_toggle_lbl, lv_color_white(), 0);
+    lv_label_set_text(s_adm_toggle_lbl, "ADMIN AP: OFF\nTAP TO START");
+    lv_obj_set_style_text_align(s_adm_toggle_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(s_adm_toggle_lbl);
+
+    // Connection details, refreshed by the 500 ms page timer.
+    s_adm_info = lv_label_create(s_admin_page);
+    lv_obj_set_style_text_font(s_adm_info, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_adm_info, lv_color_make(130, 130, 130), 0);
+    lv_label_set_text(s_adm_info, "AP off.");
+    lv_obj_set_style_text_align(s_adm_info, LV_TEXT_ALIGN_CENTER, 0);
+
+    // USB port toggle: green while live, red while detached. Disabling
+    // here also survives reboots and cold boots (NVS); restore is this
+    // button, the web console toggle, or a panic wipe.
+    s_adm_usb_toggle = lv_button_create(s_admin_page);
+    lv_obj_set_size(s_adm_usb_toggle, LCD_H_RES - 32, 70);
+    lv_obj_set_style_bg_color(s_adm_usb_toggle, lv_color_make(20, 120, 45), 0);
+    lv_obj_set_style_radius(s_adm_usb_toggle, 18, 0);
+    lv_obj_add_event_cb(s_adm_usb_toggle, usb_toggle_cb, LV_EVENT_CLICKED, NULL);
+
+    s_adm_usb_toggle_lbl = lv_label_create(s_adm_usb_toggle);
+    lv_obj_set_style_text_font(s_adm_usb_toggle_lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_adm_usb_toggle_lbl, lv_color_white(), 0);
+    lv_label_set_text(s_adm_usb_toggle_lbl, "USB PORT: ACTIVE\nTAP TO HIDE");
+    lv_obj_set_style_text_align(s_adm_usb_toggle_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(s_adm_usb_toggle_lbl);
+}
+
+// ------------------------------------------------------------
 // 500 ms refresh timer (clock + power labels)
 // ------------------------------------------------------------
 static void pages_timer_cb(lv_timer_t *t)
@@ -2035,8 +2709,15 @@ static void pages_timer_cb(lv_timer_t *t)
     if (s_nfc_page && !lv_obj_has_flag(s_nfc_page, LV_OBJ_FLAG_HIDDEN)) {
         nfc_refresh();
     }
-    if (s_deauth_page && !lv_obj_has_flag(s_deauth_page, LV_OBJ_FLAG_HIDDEN)) {
+    if ((s_deauth_page && !lv_obj_has_flag(s_deauth_page, LV_OBJ_FLAG_HIDDEN)) ||
+        (s_deauth_ch_page && !lv_obj_has_flag(s_deauth_ch_page, LV_OBJ_FLAG_HIDDEN))) {
         deauth_refresh();
+    }
+    if (s_deauth_bssid_page && !lv_obj_has_flag(s_deauth_bssid_page, LV_OBJ_FLAG_HIDDEN)) {
+        deauth_bssid_refresh();
+    }
+    if (s_hnd_page && !lv_obj_has_flag(s_hnd_page, LV_OBJ_FLAG_HIDDEN)) {
+        hnd_refresh();
     }
     // Keep the beacon pages current while any of them is on screen. The
     // SSID list lives on its own sub-page (page_show hides the mode page
@@ -2051,6 +2732,9 @@ static void pages_timer_cb(lv_timer_t *t)
     }
     if (s_mesh_page && !lv_obj_has_flag(s_mesh_page, LV_OBJ_FLAG_HIDDEN)) {
         mesh_refresh();
+    }
+    if (s_admin_page && !lv_obj_has_flag(s_admin_page, LV_OBJ_FLAG_HIDDEN)) {
+        admin_page_refresh();
     }
 }
 
@@ -2071,10 +2755,12 @@ void ui_pages_init(lv_obj_t *parent_scr)
     create_gps_page();
     create_lora_page();
     create_nfc_page();
-    create_deauth_page();
+    create_deauth_pages();
+    create_hnd_page();
     create_beacon_pages();
     create_blespam_page();
     create_mesh_page();
+    create_admin_page();
 
     // MeshCore-style chat layer: random node id + radio RX callback.
     meshchat_init();

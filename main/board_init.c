@@ -8,6 +8,7 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_touch_cst9217.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <string.h>
@@ -221,8 +222,69 @@ esp_err_t board_i2c_add_device(uint8_t addr, i2c_master_dev_handle_t *out)
     return i2c_master_bus_add_device(s_i2c_bus, &dev_cfg, out);
 }
 
+// ------------------------------------------------------------
+// I2C bus recovery.
+//
+// If a previous boot was interrupted mid-transaction (watchdog abort,
+// panic reboot), a slave can still be stuck holding SDA low, waiting
+// for the missing clock edges. The wedged slave survives soft resets -
+// the PMU rails stay up - so every subsequent I2C transaction fails
+// until the sensor is power-cycled or a full power cycle drops the
+// rails. Standard I2C bus-clear: up to 9 SCL pulses until SDA is
+// released, then a STOP condition.
+// ------------------------------------------------------------
+static void i2c_bus_recover(void)
+{
+    gpio_config_t io = {
+        .pin_bit_mask = (1ULL << BOARD_I2C_SDA) | (1ULL << BOARD_I2C_SCL),
+        .mode = GPIO_MODE_OUTPUT_OD,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+    gpio_set_level(BOARD_I2C_SCL, 1);
+    gpio_set_level(BOARD_I2C_SDA, 1);
+    // Let the (weak internal) pull-ups charge the bus capacitance before
+    // sampling - a single early read reads low on a healthy bus and would
+    // trigger a pointless recovery sequence on every boot.
+    bool sda_low = true;
+    for (int i = 0; i < 10; i++) {
+        esp_rom_delay_us(100);
+        if (gpio_get_level(BOARD_I2C_SDA) != 0) {
+            sda_low = false;
+            break;
+        }
+    }
+
+    if (sda_low) {
+        ESP_LOGW(TAG, "I2C SDA held low - running bus recovery");
+        for (int i = 0; i < 9; i++) {
+            gpio_set_level(BOARD_I2C_SCL, 0);
+            esp_rom_delay_us(10);
+            gpio_set_level(BOARD_I2C_SCL, 1);
+            esp_rom_delay_us(10);
+            if (gpio_get_level(BOARD_I2C_SDA) != 0) {
+                break;
+            }
+        }
+        // STOP: SDA low -> high while SCL is high.
+        gpio_set_level(BOARD_I2C_SDA, 0);
+        esp_rom_delay_us(10);
+        gpio_set_level(BOARD_I2C_SCL, 1);
+        esp_rom_delay_us(10);
+        gpio_set_level(BOARD_I2C_SDA, 1);
+        esp_rom_delay_us(20);
+        ESP_LOGI(TAG, "I2C bus recovery done (SDA %s)",
+                 gpio_get_level(BOARD_I2C_SDA) != 0 ? "released" : "STILL LOW");
+    }
+    // i2c_new_master_bus() reconfigures both pads for the peripheral.
+}
+
 esp_err_t board_power_init(void)
 {
+    i2c_bus_recover();
+
     i2c_master_bus_config_t bus_cfg = {
         .i2c_port = I2C_NUM_0,
         .sda_io_num = BOARD_I2C_SDA,
@@ -294,14 +356,16 @@ esp_err_t board_display_init(esp_lcd_panel_handle_t *panel_handle, esp_lcd_panel
     // buffer"), the flush errors, esp_lvgl_port never signals flush-ready
     // (it only does so from the trans-done callback) and LVGL spins
     // forever in wait_for_flushing - frozen watch, task_wdt spam.
-    // 4 rows x 410 px x 2 B = 3.3 KB per bounce allocation: small enough
-    // to be satisfied from the CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL pool
-    // (32 KB, kept out of the general heap exactly for internal-only
-    // allocations) even in a badly fragmented heap. Cost vs 12-row chunks:
-    // ~80 extra transactions per full-screen flush, a few ms at 80 MHz.
+    // 4 -> 2 rows: with Wi-Fi up, the internal DMA pool got tight enough
+    // that even a 3.3 KB bounce allocation failed once ("Failed to
+    // allocate priv TX buffer" -> LVGL spun forever in wait_for_flushing,
+    // frozen watch). 2 rows halves the contiguous DMA request to 1.6 KB,
+    // which survives a far worse heap. Cost vs 4-row chunks: ~250
+    // transactions per full-screen flush instead of ~125 - a few extra ms
+    // at 80 MHz, invisible in practice.
     const spi_bus_config_t buscfg = CO5300_PANEL_BUS_QSPI_CONFIG(
         LCD_QSPI_PCLK, LCD_QSPI_D0, LCD_QSPI_D1, LCD_QSPI_D2, LCD_QSPI_D3,
-        LCD_H_RES * 4 * sizeof(uint16_t)
+        LCD_H_RES * 2 * sizeof(uint16_t)
     );
     ESP_ERROR_CHECK(spi_bus_initialize(LCD_HOST, &buscfg, SPI_DMA_CH_AUTO));
 

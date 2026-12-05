@@ -31,10 +31,12 @@ void ui_pages_open_gps(void);
 void ui_pages_open_lora(void);
 void ui_pages_open_nfc(void);
 void ui_pages_open_deauth(void);
+void ui_pages_open_handshake(void);
 void ui_pages_open_beacon(void);
 void ui_pages_open_ble_spam(void);
 void ui_pages_open_meshchat(void);
 void ui_pages_open_meshcore(void);
+void ui_pages_open_admin(void);
 
 // Net state hook: call from the net_state_cb so the Wi-Fi page can
 // refresh its list/status. Takes the LVGL lock itself.

@@ -19,6 +19,7 @@
 #include "time_ctl.h"
 #include "ui_locked.h"
 #include "ui_unlocked.h"
+#include "usb_ctl.h"
 
 static const char *TAG = "MAIN";
 
@@ -77,6 +78,11 @@ void app_main(void)
 
     // 0a. Shutdown wake gate (before anything powers up).
     shutdown_wake_gate();
+
+    // 0b. USB port control: if the Admin console disabled the USB data
+    //     pins, re-detach them before any driver can put traffic on the
+    //     bus (state persisted in NVS).
+    usb_ctl_init();
 
     // 0. OpSec layer FIRST: fresh random base MAC (Wi-Fi + BT identity)
     //    on every reboot, before any radio stack can touch the efuse MAC.

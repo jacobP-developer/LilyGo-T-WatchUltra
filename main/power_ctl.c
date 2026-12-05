@@ -14,6 +14,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lvgl.h"
+#include "nvs.h"
 #include <time.h>
 
 static const char *TAG = "PWR";
@@ -24,11 +25,15 @@ static const char *TAG = "PWR";
 // button activity (both UIs).
 #define AUTOSLEEP_AFTER_MS (15 * 1000)
 
+#define AUTOSLEEP_NVS_NAMESPACE "power"
+#define AUTOSLEEP_NVS_KEY "autoslp"
+
 static esp_lcd_panel_handle_t s_panel;
 static bool s_sleeping;
 static uint8_t s_brightness_pct = BOARD_BRIGHTNESS;
 static lv_display_t *s_disp;
 static SemaphoreHandle_t s_sleep_mtx;
+static volatile bool s_autosleep_enabled = true;
 
 esp_err_t power_ctl_init(esp_lcd_panel_handle_t panel)
 {
@@ -59,7 +64,7 @@ static void autosleep_task(void *arg)
     (void)arg;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        if (s_sleeping || s_disp == NULL) {
+        if (!s_autosleep_enabled || s_sleeping || s_disp == NULL) {
             continue;
         }
         if (lv_display_get_inactive_time(s_disp) >= AUTOSLEEP_AFTER_MS) {
@@ -80,11 +85,43 @@ esp_err_t power_ctl_autosleep_start(lv_display_t *disp)
             return ESP_ERR_NO_MEM;
         }
     }
-    if (xTaskCreate(autosleep_task, "autoslp", 3072, NULL, 3, NULL) != pdPASS) {
+    // Restore the user's enabled/disabled choice across reboots.
+    nvs_handle_t h;
+    uint8_t v = 1;
+    if (nvs_open(AUTOSLEEP_NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, AUTOSLEEP_NVS_KEY, &v);
+        nvs_close(h);
+    }
+    s_autosleep_enabled = (v != 0);
+
+    // 6 KB stack: this task runs power_screen_sleep(), which with Wi-Fi
+    // enabled performs the full driver teardown (esp_wifi_stop ->
+    // esp_wifi_deinit -> esp_netif_destroy_default_wifi -> lwIP calls) -
+    // the same call depth the 6 KB net worker handles. On the original
+    // 3 KB stack that chain overflowed and rebooted the watch.
+    if (xTaskCreate(autosleep_task, "autoslp", 6144, NULL, 3, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "Auto-sleep after %d s of inactivity", AUTOSLEEP_AFTER_MS / 1000);
+    ESP_LOGI(TAG, "Auto-sleep after %d s of inactivity (%s)",
+             AUTOSLEEP_AFTER_MS / 1000, s_autosleep_enabled ? "on" : "off");
     return ESP_OK;
+}
+
+bool power_ctl_autosleep_is_enabled(void)
+{
+    return s_autosleep_enabled;
+}
+
+void power_ctl_autosleep_set_enabled(bool enabled)
+{
+    s_autosleep_enabled = enabled;
+    nvs_handle_t h;
+    if (nvs_open(AUTOSLEEP_NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, AUTOSLEEP_NVS_KEY, enabled ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ESP_LOGI(TAG, "Auto-sleep %s", enabled ? "enabled" : "disabled");
 }
 
 void power_set_brightness(uint8_t percent)
@@ -131,7 +168,17 @@ esp_err_t power_screen_sleep(void)
         }
         return ESP_OK;
     }
-    network_wifi_stop();
+
+    // network_wifi_stop() refuses while the net worker is mid-command
+    // (s_wifi_busy) - retry briefly instead of sleeping with Wi-Fi up,
+    // which the driver rejects and would just make the monitor re-fire
+    // every second.
+    for (int attempt = 0; attempt < 5; attempt++) {
+        if (network_wifi_stop() != ESP_ERR_INVALID_STATE) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
     network_ble_stop();
 
     // Hold the LVGL port lock across the whole sleep/wake transition:

@@ -3,6 +3,7 @@
 #include "opsec.h"
 #include "ui_unlocked.h"
 #include "wifi_tools.h"
+#include "hnd_export.h"
 
 #include "esp_check.h"
 #include "esp_event.h"
@@ -41,6 +42,8 @@ static char s_pending_pass[65];
 static wifi_ap_record_t s_ap_records[NETWORK_MAX_APS];
 static int s_ap_count;
 static esp_netif_t *s_sta_netif;
+static esp_netif_t *s_ap_netif;    // admin softAP netif (WIFI_AP_DEF)
+static bool s_ap_up;               // admin softAP active
 #ifdef BLE_SUPPORT
 static volatile bool s_ble_stopping;
 #endif
@@ -171,11 +174,18 @@ static void wifi_process_evt(net_evt_t evt)
                     char ssid[33];
                     memcpy(ssid, s_ap_records[i].ssid, 32);
                     ssid[32] = '\0';
-                    // Cap the SSID at 20 chars so a line always fits the
-                    // Logs console without wrapping off screen.
-                    ui_log_append("%-20.20s ch%-2d %4d dBm",
-                                  ssid[0] ? ssid : "(hidden)",
-                                  s_ap_records[i].primary, s_ap_records[i].rssi);
+                    // BSSID (AP MAC) is the only way to tell a multi-BSSID
+                    // AP (mesh node / band-steered router: consecutive MACs,
+                    // same OUI) apart from spoofed clones of one SSID on
+                    // different channels. SSID capped at 14 chars so the
+                    // whole line fits the Logs console without wrapping.
+                    ui_log_append(
+                        "%-14.14s ch%-2d %4d dBm %02x:%02x:%02x:%02x:%02x:%02x",
+                        ssid[0] ? ssid : "(hidden)",
+                        s_ap_records[i].primary, s_ap_records[i].rssi,
+                        s_ap_records[i].bssid[0], s_ap_records[i].bssid[1],
+                        s_ap_records[i].bssid[2], s_ap_records[i].bssid[3],
+                        s_ap_records[i].bssid[4], s_ap_records[i].bssid[5]);
                 }
             }
             // Drop any records beyond what we kept.
@@ -320,10 +330,13 @@ static esp_err_t wifi_ensure_inited(void)
     // so in a dense RF area a scan balloons it (32 x 1600 B) right when
     // the LCD bounce allocation also needs memory. Cap every pool; the
     // freed headroom is what keeps scans working in busy places.
-    cfg.static_rx_buf_num = 6;    // default 10  (x 1600 B)
-    cfg.dynamic_rx_buf_num = 8;   // default 32  (x 1600 B, scan-time RX)
-    cfg.dynamic_tx_buf_num = 12;  // default 32
-    cfg.mgmt_sbuf_num = 12;       // default 32  (min 6, max 32)
+    cfg.static_rx_buf_num = 4;    // default 10  (x 1600 B) - these come out
+                                  // of the same internal DMA pool the LCD
+                                  // bounce buffer needs; 4 is enough for a
+                                  // watch doing scans/chat/EAPOL sniffing
+    cfg.dynamic_rx_buf_num = 6;   // default 32  (x 1600 B, scan-time RX)
+    cfg.dynamic_tx_buf_num = 8;   // default 32
+    cfg.mgmt_sbuf_num = 8;        // default 32  (min 6, max 32)
     ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "esp_wifi_init failed");
 
     ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
@@ -349,6 +362,8 @@ esp_err_t network_wifi_stop(void)
     // driver is torn down: stopping while a raw frame is in flight or
     // sniffer mode is still enabled deadlocks it.
     wifi_tools_stop_all();
+    // A Telegram send must be cancelled before the driver is torn down.
+    hnd_export_stop();
 
     if (s_state.wifi_active) {
         ESP_LOGI(TAG, "Wi-Fi stopping");
@@ -384,6 +399,14 @@ esp_err_t network_wifi_stop(void)
         esp_netif_destroy_default_wifi(s_sta_netif);
         s_sta_netif = NULL;
     }
+    if (s_ap_netif != NULL) {
+        // Same official-counterpart rule as the STA netif above: the AP
+        // default handlers are unregistered first, so the queued-but-
+        // undelivered AP_STOP event cannot touch the freed netif.
+        esp_netif_destroy_default_wifi(s_ap_netif);
+        s_ap_netif = NULL;
+    }
+    s_ap_up = false;
 
     s_state.wifi_active = false;
     s_state.wifi_scanning = false;
@@ -760,6 +783,99 @@ esp_err_t network_ble_toggle(void)
     s_ble_busy = false;
     return err;
 #endif
+}
+
+bool network_ble_is_active(void)
+{
+#ifdef BLE_SUPPORT
+    return s_state.ble_active;
+#else
+    return false;
+#endif
+}
+
+// ------------------------------------------------------------
+// Admin softAP
+// ------------------------------------------------------------
+
+esp_err_t network_ap_start(const char *ssid, const char *pass)
+{
+    if (ssid == NULL || ssid[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_wifi_busy) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_wifi_busy = true;
+
+    esp_err_t err = ESP_OK;
+    // One radio at a time (same rule as wifi_start_impl): the AP and the
+    // BT controller do not fit in internal RAM together.
+    if (s_state.ble_active) {
+        ui_log_append("AP: stopping BLE (one radio at a time)");
+        network_ble_stop();
+    }
+    if (ble_spam_is_resident()) {
+        ui_log_append("AP: releasing BLE spam stack");
+        ble_spam_release_radio();
+    }
+
+    err = wifi_ensure_inited();
+    if (err == ESP_OK) {
+        if (s_ap_netif == NULL) {
+            esp_netif_create_default_wifi_ap();
+            s_ap_netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+        }
+        wifi_config_t cfg = { 0 };
+        strlcpy((char *)cfg.ap.ssid, ssid, sizeof(cfg.ap.ssid));
+        cfg.ap.ssid_len = strlen(ssid);
+        if (pass && strlen(pass) >= 8) {
+            strlcpy((char *)cfg.ap.password, pass, sizeof(cfg.ap.password));
+            cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
+        } else {
+            cfg.ap.authmode = WIFI_AUTH_OPEN;
+        }
+        cfg.ap.max_connection = 4;
+        cfg.ap.channel = 6;
+        err = esp_wifi_set_mode(WIFI_MODE_AP);
+        if (err == ESP_OK) {
+            err = esp_wifi_set_config(WIFI_IF_AP, &cfg);
+        }
+        if (err == ESP_OK) {
+            err = esp_wifi_start();
+        }
+    }
+
+    if (err == ESP_OK) {
+        // "Radio active" for the toggle/stop paths: network_wifi_stop()
+        // then tears the AP down with the same full driver release.
+        s_state.wifi_active = true;
+        s_ap_up = true;
+        ui_log_append("AP: %s up (192.168.4.1)", ssid);
+        notify();
+    } else {
+        s_ap_up = false;
+        ESP_LOGE(TAG, "AP start failed: %s", esp_err_to_name(err));
+        ui_log_append("AP: start FAILED (%s)", esp_err_to_name(err));
+    }
+
+    s_wifi_busy = false;
+    return err;
+}
+
+esp_err_t network_ap_stop(void)
+{
+    if (!s_ap_up) {
+        return ESP_OK;
+    }
+    // network_wifi_stop() stops the radio and releases the driver and its
+    // buffers; the AP netif is destroyed there as well.
+    return network_wifi_stop();
+}
+
+bool network_ap_is_up(void)
+{
+    return s_ap_up;
 }
 
 // ------------------------------------------------------------

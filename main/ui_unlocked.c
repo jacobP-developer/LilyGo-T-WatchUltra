@@ -342,8 +342,11 @@ static void app_button_cb(lv_event_t *e)
     case 5:   // "BLE Spam" (Wi-Fi & BLE page)
         ui_pages_open_ble_spam();
         break;
-    case 6:   // "Analyzer" (Wi-Fi & BLE page)
-        ui_pages_open_analyzer();
+    case 6:   // "Admin" (web console toggle page)
+        ui_pages_open_admin();
+        break;
+    case 7:   // "Handshake" (Wi-Fi & BLE page)
+        ui_pages_open_handshake();
         break;
     case 8:   // "Settings" (Wi-Fi & BLE page) -> quick-settings shade
     case 108: // "Settings" (NFC & LoRa page)
@@ -543,12 +546,12 @@ static lv_obj_t *create_wifi_ble_page(lv_obj_t *parent)
     // Bubble gestures started on the grid/buttons up to the page handler
     lv_obj_add_flag(grid, LV_OBJ_FLAG_EVENT_BUBBLE);
 
-    const char *icons[] = { "WF", "DEA", "EVI", "BCN", "BLE", "BSP", "ANA", "HND", "CFG" };
-    const char *labels[] = { "Wi-Fi: Off", "Deauth", "Evil Twin", "Beacon", "BLE: Off", "BLE Spam", "Analyzer", "Handshake", "Settings" };
-    // Functional: Wi-Fi, Deauth, Beacon, BLE, BLE Spam, Analyzer,
-    // Settings. The red-tinted buttons are placeholders (see
+    const char *icons[] = { "WF", "DEA", "EVI", "BCN", "BLE", "BSP", "ADM", "HND", "CFG" };
+    const char *labels[] = { "Wi-Fi: Off", "Deauth", "Evil Twin", "Beacon", "BLE: Off", "BLE Spam", "Admin", "Handshake", "Settings" };
+    // Functional: Wi-Fi, Deauth, Beacon, BLE, BLE Spam, Admin,
+    // Handshake, Settings. The red-tinted buttons are placeholders (see
     // create_app_button).
-    bool func[] = { true, true, false, true, true, true, true, false, true };
+    bool func[] = { true, true, false, true, true, true, true, true, true };
 
     for (int i = 0; i < 9; i++) {
         lv_obj_t *btn = create_app_button(grid, icons[i], labels[i], i, func[i]);

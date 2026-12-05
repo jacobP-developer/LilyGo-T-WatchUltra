@@ -41,6 +41,11 @@ esp_err_t power_ctl_autosleep_start(lv_display_t *disp);
 // on their own - button handlers must call this.
 void power_ctl_note_activity(void);
 
+// Enable/disable the auto-sleep inactivity monitor (persisted in NVS).
+// The manual Sleep button is unaffected. Default: enabled.
+void power_ctl_autosleep_set_enabled(bool enabled);
+bool power_ctl_autosleep_is_enabled(void);
+
 // PMU shutdown. keep_battery=true: normal shutdown, RTC domain stays
 // powered. keep_battery=false: also opens BATFET (battery disconnected).
 void power_shutdown(bool keep_battery);

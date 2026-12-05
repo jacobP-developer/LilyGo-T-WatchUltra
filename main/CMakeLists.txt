@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "main.c" "ui_unlocked.c" "ui_pages.c" "board_init.c" "network_ctl.c" "time_ctl.c" "power_ctl.c" "button_ctl.c" "gps_ctl.c" "wifi_tools.c" "lora_ctl.c" "nfc_ctl.c" "ble_spam.c" "opsec.c" "meshchat.c" "ui_meshcore.c" "ui_locked.c" "lock_ctl.c" "step_ctl.c" "sd_ctl.c" "assets/wallpaper_locked.c"
+    SRCS "main.c" "ui_unlocked.c" "ui_pages.c" "board_init.c" "network_ctl.c" "time_ctl.c" "power_ctl.c" "button_ctl.c" "gps_ctl.c" "wifi_tools.c" "hnd_export.c" "lora_ctl.c" "nfc_ctl.c" "ble_spam.c" "opsec.c" "meshchat.c" "ui_meshcore.c" "ui_locked.c" "lock_ctl.c" "step_ctl.c" "sd_ctl.c" "admin_ctl.c" "usb_ctl.c" "assets/wallpaper_locked.c"
     INCLUDE_DIRS "."
     REQUIRES
         esp_lcd
@@ -11,7 +11,11 @@ idf_component_register(
         esp_wifi
         esp_event
         esp_netif
+        esp_http_client
+        esp_http_server
+        mbedtls
         nvs_flash
+        efuse
         bt
         esp_hw_support
         lwip

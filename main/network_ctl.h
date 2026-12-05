@@ -62,6 +62,26 @@ esp_err_t network_ble_toggle(void);
 // Turn BLE off unconditionally (no-op when already off).
 esp_err_t network_ble_stop(void);
 
+// True while the NimBLE host is initialised and advertising.
+bool network_ble_is_active(void);
+
+// ------------------------------------------------------------
+// Admin softAP (WPA2, own netif, 192.168.4.1/24).
+// Reuses the same Wi-Fi driver lifecycle as the STA path (one-radio
+// rule enforced: BLE / BLE spam are released first). The stop path
+// tears the driver down completely, like network_wifi_stop().
+// ------------------------------------------------------------
+
+// Bring up the softAP with the given SSID/PSK (PSK >= 8 chars -> WPA2,
+// otherwise open). Synchronous: call from a worker, not the LVGL task.
+esp_err_t network_ap_start(const char *ssid, const char *pass);
+
+// Tear the softAP (and the whole Wi-Fi driver) down. Synchronous.
+esp_err_t network_ap_stop(void);
+
+// True while the admin softAP is up.
+bool network_ap_is_up(void);
+
 // ------------------------------------------------------------
 // WPA2 connection flow (Wi-Fi Setup page)
 // ------------------------------------------------------------
